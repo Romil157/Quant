@@ -183,21 +183,7 @@ class ExperimentTracker:
         if not fields:
             return False
 
-        key = tuple(fields)
-        queries = {
-            ("metrics",): "UPDATE experiments SET metrics = ? WHERE experiment_id = ?",
-            ("status",): "UPDATE experiments SET status = ? WHERE experiment_id = ?",
-            ("notes",): "UPDATE experiments SET notes = ? WHERE experiment_id = ?",
-            ("metrics", "status"): "UPDATE experiments SET metrics = ?, status = ? WHERE experiment_id = ?",
-            ("metrics", "notes"): "UPDATE experiments SET metrics = ?, notes = ? WHERE experiment_id = ?",
-            ("status", "notes"): "UPDATE experiments SET status = ?, notes = ? WHERE experiment_id = ?",
-            ("metrics", "status", "notes"): "UPDATE experiments SET metrics = ?, status = ?, notes = ? WHERE experiment_id = ?",
-        }
-
-        query = queries.get(key)
-        if not query:
-            return False
-
+        query = f"UPDATE experiments SET {', '.join(f'{f} = ?' for f in fields)} WHERE experiment_id = ?"
         params.append(experiment_id)
         with self._get_conn() as conn:
             cursor = conn.execute(query, params)

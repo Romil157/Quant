@@ -4,6 +4,8 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
+from quant.features.statistical import z_score as z_score
+
 
 def simple_returns(prices: pd.Series) -> pd.Series:
     """Calculate simple returns: (price_t - price_{t-1}) / price_{t-1}."""
@@ -113,8 +115,3 @@ def atr(
     return tr.rolling(window=window, min_periods=window).mean()
 
 
-def z_score(prices: pd.Series, window: int = 20) -> pd.Series:
-    """Z-score normalization over rolling window."""
-    mean = prices.rolling(window=window, min_periods=window).mean()
-    std = prices.rolling(window=window, min_periods=window).std()
-    return (prices - mean) / std

@@ -8,77 +8,34 @@ from __future__ import annotations
 import argparse
 import sys
 from pathlib import Path
-from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import yaml
+from common import (
+    build_constraints as _build_constraints,
+)
+from common import (
+    build_execution_config as _build_execution_config,
+)
+from common import (
+    filter_strategy_params as _filter_params,
+)
+from common import (
+    parse_strategy_kwargs as _parse_strategy_kwargs,
+)
+from common import (
+    strategy_factory as _strategy_factory,
+)
 
 from quant.backtest.engine import BacktestConfig
-from quant.backtest.execution import ExecutionConfig
 from quant.data import download_data
-from quant.portfolio.construction import PortfolioConstraints
 from quant.research import (
     WalkForwardConfig,
     WalkForwardValidator,
 )
 from quant.strategies import STRATEGY_REGISTRY, create_strategy
-
-
-def _strategy_factory(name: str):
-    """Return a callable ``params -> Strategy`` for the registry strategy."""
-    def factory(params: dict[str, Any]):
-        try:
-            return create_strategy(name, **params)
-        except TypeError:
-            return create_strategy(name)
-
-    return factory
-
-
-def _build_execution_config(cfg: dict[str, Any]) -> ExecutionConfig:
-    exec_cfg = cfg.get("execution", {})
-    return ExecutionConfig(
-        commission_bps=float(exec_cfg.get("commission_bps", 2.0)),
-        spread_bps=float(exec_cfg.get("spread_bps", 1.0)),
-        slippage_bps=float(exec_cfg.get("slippage_bps", 2.0)),
-        market_impact_bps=float(exec_cfg.get("market_impact_bps", 0.0)),
-    )
-
-
-def _build_constraints(cfg: dict[str, Any]) -> PortfolioConstraints:
-    pf = cfg.get("portfolio", {})
-    return PortfolioConstraints(
-        max_position=float(pf.get("max_position", 1.0)),
-        max_gross_exposure=float(pf.get("max_gross_exposure", 1.0)),
-        max_net_exposure=float(pf.get("max_net_exposure", 1.0)),
-        long_only=bool(pf.get("long_only", True)),
-        target_volatility=pf.get("target_volatility"),
-    )
-
-
-def _parse_strategy_kwargs(args: argparse.Namespace, strategy_cfg: dict[str, Any]) -> dict[str, Any]:
-    """Merge CLI strategy overrides on top of YAML strategy params."""
-    params: dict[str, Any] = dict(strategy_cfg.get("params", {}))
-
-    if args.lookback is not None:
-        params["lookback"] = args.lookback
-    if args.top_n is not None:
-        params["top_n"] = args.top_n
-    if args.rebalance_freq is not None:
-        params["rebalance_freq"] = args.rebalance_freq
-
-    return params
-
-
-def _filter_params(strategy_cls: type, params: dict[str, Any]) -> dict[str, Any]:
-    """Keep only kwargs the strategy's __init__ actually accepts."""
-    import inspect
-
-    sig = inspect.signature(strategy_cls.__init__)
-    accepted = {
-        name for name, p in sig.parameters.items()
-        if name != "self" and p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY)
-    }
-    return {k: v for k, v in params.items() if k in accepted}
 
 
 def _apply_bonferroni(alpha: float, n_tests: int) -> float:

@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import pandas as pd
@@ -191,119 +191,78 @@ class PaperState:
                 )
             """)
 
+    def _execute(self, sql: str, params: tuple = ()) -> list[Any]:
+        with self._connect() as conn:
+            return cast(list[Any], conn.execute(sql, params).fetchall())
+
     def get_cash(self) -> float:
         """Get current cash balance."""
-        with self._connect() as conn:
-            row = conn.execute("SELECT amount FROM cash WHERE id = 1").fetchone()
-            return row[0] if row else 0.0
+        rows = self._execute("SELECT amount FROM cash WHERE id = 1")
+        return rows[0][0] if rows else 0.0
 
     def set_cash(self, amount: float) -> None:
         """Set cash balance."""
-        with self._connect() as conn:
-            conn.execute(
-                "UPDATE cash SET amount = ?, updated_at = CURRENT_TIMESTAMP WHERE id = 1",
-                (amount,)
-            )
+        self._execute("UPDATE cash SET amount = ?, updated_at = CURRENT_TIMESTAMP WHERE id = 1", (amount,))
+
+    @staticmethod
+    def _row_to_pos(row: tuple) -> dict:
+        return {
+            "symbol": row[0],
+            "quantity": row[1],
+            "avg_price": row[2],
+            "market_value": row[3],
+            "unrealized_pnl": row[4],
+            "realized_pnl": row[5],
+        }
 
     def get_position(self, symbol: str) -> dict | None:
         """Get position for a symbol."""
-        with self._connect() as conn:
-            row = conn.execute(
-                "SELECT symbol, quantity, avg_price, market_value, unrealized_pnl, realized_pnl FROM positions WHERE symbol = ?",
-                (symbol,)
-            ).fetchone()
-            if row:
-                return {
-                    "symbol": row[0],
-                    "quantity": row[1],
-                    "avg_price": row[2],
-                    "market_value": row[3],
-                    "unrealized_pnl": row[4],
-                    "realized_pnl": row[5],
-                }
-            return None
+        rows = self._execute("SELECT symbol, quantity, avg_price, market_value, unrealized_pnl, realized_pnl FROM positions WHERE symbol = ?", (symbol,))
+        return self._row_to_pos(rows[0]) if rows else None
 
-    def set_position(self, symbol: str, quantity: float, avg_price: float,
-                     market_value: float, unrealized_pnl: float, realized_pnl: float) -> None:
+    def set_position(self, symbol: str, quantity: float, avg_price: float, market_value: float, unrealized_pnl: float, realized_pnl: float) -> None:
         """Set or update position."""
-        with self._connect() as conn:
-            conn.execute("""
-                INSERT OR REPLACE INTO positions
-                (symbol, quantity, avg_price, market_value, unrealized_pnl, realized_pnl, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
-            """, (symbol, quantity, avg_price, market_value, unrealized_pnl, realized_pnl))
+        self._execute(
+            "INSERT OR REPLACE INTO positions (symbol, quantity, avg_price, market_value, unrealized_pnl, realized_pnl, updated_at) VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)",
+            (symbol, quantity, avg_price, market_value, unrealized_pnl, realized_pnl),
+        )
 
     def delete_position(self, symbol: str) -> None:
         """Delete position (when flat)."""
-        with self._connect() as conn:
-            conn.execute("DELETE FROM positions WHERE symbol = ?", (symbol,))
+        self._execute("DELETE FROM positions WHERE symbol = ?", (symbol,))
 
     def get_all_positions(self) -> dict[str, dict]:
         """Get all positions."""
-        with self._connect() as conn:
-            rows = conn.execute(
-                "SELECT symbol, quantity, avg_price, market_value, unrealized_pnl, realized_pnl FROM positions"
-            ).fetchall()
-            return {
-                row[0]: {
-                    "symbol": row[0],
-                    "quantity": row[1],
-                    "avg_price": row[2],
-                    "market_value": row[3],
-                    "unrealized_pnl": row[4],
-                    "realized_pnl": row[5],
-                }
-                for row in rows
-            }
+        rows = self._execute("SELECT symbol, quantity, avg_price, market_value, unrealized_pnl, realized_pnl FROM positions")
+        return {r[0]: self._row_to_pos(r) for r in rows}
 
     def save_order(self, order: Order) -> None:
         """Save order to database."""
-        with self._connect() as conn:
-            conn.execute("""
-                INSERT OR REPLACE INTO orders
-                (order_id, symbol, side, quantity, order_type, limit_price, status,
-                 filled_quantity, avg_fill_price, commission, timestamp)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """, (
-                order.order_id, order.symbol, order.side.value, order.quantity,
-                order.order_type.value, order.limit_price, order.status.value,
-                order.filled_quantity, order.avg_fill_price, order.commission,
-                order.timestamp.isoformat() if order.timestamp else None
-            ))
+        self._execute(
+            "INSERT OR REPLACE INTO orders (order_id, symbol, side, quantity, order_type, limit_price, status, filled_quantity, avg_fill_price, commission, timestamp) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (order.order_id, order.symbol, order.side.value, order.quantity, order.order_type.value, order.limit_price, order.status.value, order.filled_quantity, order.avg_fill_price, order.commission, order.timestamp.isoformat() if order.timestamp else None),
+        )
 
     def save_fill(self, fill: Fill) -> None:
         """Save fill to database."""
-        with self._connect() as conn:
-            conn.execute("""
-                INSERT OR REPLACE INTO fills
-                (fill_id, order_id, symbol, side, quantity, price, commission, timestamp)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """, (
-                fill.fill_id, fill.order_id, fill.symbol, fill.side.value,
-                fill.quantity, fill.price, fill.commission,
-                fill.timestamp.isoformat() if fill.timestamp else None
-            ))
+        self._execute(
+            "INSERT OR REPLACE INTO fills (fill_id, order_id, symbol, side, quantity, price, commission, timestamp) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (fill.fill_id, fill.order_id, fill.symbol, fill.side.value, fill.quantity, fill.price, fill.commission, fill.timestamp.isoformat() if fill.timestamp else None),
+        )
 
-    def save_snapshot(self, timestamp: datetime, cash: float, total_value: float,
-                      gross_exposure: float, net_exposure: float) -> None:
+    def save_snapshot(self, timestamp: datetime, cash: float, total_value: float, gross_exposure: float, net_exposure: float) -> None:
         """Save account snapshot."""
-        with self._connect() as conn:
-            conn.execute("""
-                INSERT OR REPLACE INTO account_snapshots
-                (timestamp, cash, total_value, gross_exposure, net_exposure)
-                VALUES (?, ?, ?, ?, ?)
-            """, (timestamp.isoformat(), cash, total_value, gross_exposure, net_exposure))
+        self._execute(
+            "INSERT OR REPLACE INTO account_snapshots (timestamp, cash, total_value, gross_exposure, net_exposure) VALUES (?, ?, ?, ?, ?)",
+            (timestamp.isoformat(), cash, total_value, gross_exposure, net_exposure),
+        )
 
     def load_portfolio_state(self, portfolio) -> None:
         """Load portfolio state from database."""
-        # Load cash
         portfolio.cash = self.get_cash()
-
-        # Load positions
-        positions = self.get_all_positions()
-        for symbol, pos in positions.items():
+        for pos in self.get_all_positions().values():
             if pos["quantity"] != 0:
-                portfolio.positions[symbol] = Position(
+                portfolio.positions[pos["symbol"]] = Position(
                     symbol=pos["symbol"],
                     quantity=pos["quantity"],
                     avg_price=pos["avg_price"],
@@ -314,26 +273,10 @@ class PaperState:
 
     def get_account_history(self, limit: int = 100) -> list[dict]:
         """Get recent account snapshots."""
-        with self._connect() as conn:
-            rows = conn.execute(
-                "SELECT timestamp, cash, total_value, gross_exposure, net_exposure "
-                "FROM account_snapshots ORDER BY timestamp DESC LIMIT ?",
-                (limit,)
-            ).fetchall()
-            return [
-                {
-                    "timestamp": row[0],
-                    "cash": row[1],
-                    "total_value": row[2],
-                    "gross_exposure": row[3],
-                    "net_exposure": row[4],
-                }
-                for row in rows
-            ]
+        rows = self._execute("SELECT timestamp, cash, total_value, gross_exposure, net_exposure FROM account_snapshots ORDER BY timestamp DESC LIMIT ?", (limit,))
+        return [{"timestamp": r[0], "cash": r[1], "total_value": r[2], "gross_exposure": r[3], "net_exposure": r[4]} for r in rows]
 
-    def get_snapshots(self, limit: int = 100) -> list[dict]:
-        """Get recent account snapshots (alias for get_account_history)."""
-        return self.get_account_history(limit)
+    get_snapshots = get_account_history
 
 
 class PaperDataFeed:

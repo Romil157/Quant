@@ -8,8 +8,27 @@ from functools import lru_cache
 from pathlib import Path
 
 
-@dataclass
-class DatabaseConfig:
+class MaskedReprMixin:
+    """Dataclass mixin providing automatic masking for sensitive fields in repr/str."""
+    _SENSITIVE_FIELDS = {"password", "secret_key", "sentry_dsn", "api_key"}
+
+    def __repr__(self) -> str:
+        parts = []
+        for f in getattr(self, "__dataclass_fields__", {}).values():
+            val = getattr(self, f.name)
+            if f.name in self._SENSITIVE_FIELDS:
+                val_repr = "'***'" if val else ("''" if isinstance(val, str) else "None")
+            else:
+                val_repr = repr(val)
+            parts.append(f"{f.name}={val_repr}")
+        return f"{self.__class__.__name__}({', '.join(parts)})"
+
+    def __str__(self) -> str:
+        return repr(self)
+
+
+@dataclass(repr=False)
+class DatabaseConfig(MaskedReprMixin):
     """Database configuration."""
     host: str = "localhost"
     port: int = 5432
@@ -23,20 +42,9 @@ class DatabaseConfig:
     def url(self) -> str:
         return f"postgresql://{self.user}:{self.password}@{self.host}:{self.port}/{self.database}"
 
-    def __repr__(self) -> str:
-        pwd_str = "'***'" if self.password else "''"
-        return (
-            f"DatabaseConfig(host={self.host!r}, port={self.port!r}, database={self.database!r}, "
-            f"user={self.user!r}, password={pwd_str}, pool_size={self.pool_size!r}, "
-            f"max_overflow={self.max_overflow!r})"
-        )
 
-    def __str__(self) -> str:
-        return repr(self)
-
-
-@dataclass
-class RedisConfig:
+@dataclass(repr=False)
+class RedisConfig(MaskedReprMixin):
     """Redis configuration."""
     host: str = "localhost"
     port: int = 6379
@@ -48,16 +56,6 @@ class RedisConfig:
     def url(self) -> str:
         auth = f":{self.password}@" if self.password else ""
         return f"redis://{auth}{self.host}:{self.port}/{self.db}"
-
-    def __repr__(self) -> str:
-        pwd_str = "'***'" if self.password else "None"
-        return (
-            f"RedisConfig(host={self.host!r}, port={self.port!r}, db={self.db!r}, "
-            f"password={pwd_str}, max_connections={self.max_connections!r})"
-        )
-
-    def __str__(self) -> str:
-        return repr(self)
 
 
 @dataclass
@@ -74,8 +72,8 @@ class APIConfig:
 
 
 
-@dataclass
-class MonitoringConfig:
+@dataclass(repr=False)
+class MonitoringConfig(MaskedReprMixin):
     """Monitoring and observability configuration."""
     enable_metrics: bool = True
     metrics_port: int = 9090
@@ -86,18 +84,6 @@ class MonitoringConfig:
     log_file: str | None = None
     sentry_dsn: str | None = None
     prometheus_multiproc_dir: str | None = None
-
-    def __repr__(self) -> str:
-        dsn_str = "'***'" if self.sentry_dsn else "None"
-        return (
-            f"MonitoringConfig(enable_metrics={self.enable_metrics!r}, metrics_port={self.metrics_port!r}, "
-            f"enable_tracing={self.enable_tracing!r}, tracing_sample_rate={self.tracing_sample_rate!r}, "
-            f"log_level={self.log_level!r}, log_format={self.log_format!r}, log_file={self.log_file!r}, "
-            f"sentry_dsn={dsn_str}, prometheus_multiproc_dir={self.prometheus_multiproc_dir!r})"
-        )
-
-    def __str__(self) -> str:
-        return repr(self)
 
 
 @dataclass
@@ -131,8 +117,8 @@ class StorageConfig:
             path.mkdir(parents=True, exist_ok=True)
 
 
-@dataclass
-class SecurityConfig:
+@dataclass(repr=False)
+class SecurityConfig(MaskedReprMixin):
     """Security configuration."""
     api_key: str = ""
     secret_key: str = ""
@@ -143,19 +129,6 @@ class SecurityConfig:
     allowed_hosts: list[str] = field(default_factory=lambda: ["*"])
     ssl_certfile: str | None = None
     ssl_keyfile: str | None = None
-
-    def __repr__(self) -> str:
-        key_str = "'***'" if self.api_key else "''"
-        sec_str = "'***'" if self.secret_key else "''"
-        return (
-            f"SecurityConfig(api_key={key_str}, secret_key={sec_str}, api_key_header={self.api_key_header!r}, "
-            f"require_auth={self.require_auth!r}, jwt_algorithm={self.jwt_algorithm!r}, "
-            f"jwt_expiration_minutes={self.jwt_expiration_minutes!r}, allowed_hosts={self.allowed_hosts!r}, "
-            f"ssl_certfile={self.ssl_certfile!r}, ssl_keyfile={self.ssl_keyfile!r})"
-        )
-
-    def __str__(self) -> str:
-        return repr(self)
 
 
 @dataclass

@@ -3,14 +3,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime
-from enum import Enum, StrEnum
+from enum import Enum
 
-from quant.backtest.india_costs import TradeCostBreakdown, TradeType
-
-
-class OrderSide(StrEnum):
-    BUY = "buy"
-    SELL = "sell"
+from quant.backtest.india_costs import OrderSide, TradeCostBreakdown, TradeType
 
 
 class OrderType(Enum):

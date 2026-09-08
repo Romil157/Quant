@@ -480,6 +480,39 @@ class ResearchReport:
         perf = report.get('performance', {})
         plots = report.get('plots', {})
 
+        cards = [
+            ("total_return_pct", "Total Return"),
+            ("cagr_pct", "CAGR"),
+            ("sharpe", "Sharpe Ratio"),
+            ("sortino", "Sortino Ratio"),
+            ("max_dd_pct", "Max Drawdown"),
+            ("num_trades", "Number of Trades"),
+        ]
+        metric_cards = "\n".join(
+            f'            <div class="metric-card"><div class="metric-value">{summary.get(k, "N/A")}</div><div class="metric-label">{lbl}</div></div>'
+            for k, lbl in cards
+        )
+
+        perf_rows = [
+            ("Total Return", f"{perf.get('total_return', 0)*100:.2f}%", 'positive' if perf.get('total_return', 0) >= 0 else 'negative'),
+            ("CAGR", f"{perf.get('cagr', 0)*100:.2f}%", 'positive' if perf.get('cagr', 0) >= 0 else 'negative'),
+            ("Annual Volatility", f"{perf.get('annual_volatility', 0)*100:.2f}%", ''),
+            ("Sharpe Ratio", f"{perf.get('sharpe_ratio', 0):.2f}", 'positive' if perf.get('sharpe_ratio', 0) >= 1 else 'negative'),
+            ("Sortino Ratio", f"{perf.get('sortino_ratio', 0):.2f}", ''),
+            ("Calmar Ratio", f"{perf.get('calmar_ratio', 0):.2f}", ''),
+            ("Max Drawdown", f"{perf.get('max_drawdown', 0)*100:.2f}%", 'negative'),
+            ("Max DD Duration", f"{perf.get('max_dd_duration', 0)} bars", ''),
+            ("VaR (95%)", f"{perf.get('var_95', 0)*100:.2f}%", 'negative'),
+            ("CVaR (95%)", f"{perf.get('cvar_95', 0)*100:.2f}%", 'negative'),
+            ("Win Rate", f"{perf.get('win_rate', 0)*100:.1f}%", ''),
+            ("Profit Factor", f"{perf.get('profit_factor', 0):.2f}", ''),
+            ("Number of Trades", f"{perf.get('num_trades', 0)}", ''),
+        ]
+        table_rows = "\n".join(
+            f'            <tr><td>{lbl}</td><td class="{cls}">{val}</td></tr>'
+            for lbl, val, cls in perf_rows
+        )
+
         html = f"""
 <!DOCTYPE html>
 <html>
@@ -512,48 +545,13 @@ class ResearchReport:
 
         <h2>Summary</h2>
         <div class="metrics">
-            <div class="metric-card">
-                <div class="metric-value">{summary.get('total_return_pct', 'N/A')}</div>
-                <div class="metric-label">Total Return</div>
-            </div>
-            <div class="metric-card">
-                <div class="metric-value">{summary.get('cagr_pct', 'N/A')}</div>
-                <div class="metric-label">CAGR</div>
-            </div>
-            <div class="metric-card">
-                <div class="metric-value">{summary.get('sharpe', 'N/A')}</div>
-                <div class="metric-label">Sharpe Ratio</div>
-            </div>
-            <div class="metric-card">
-                <div class="metric-value">{summary.get('sortino', 'N/A')}</div>
-                <div class="metric-label">Sortino Ratio</div>
-            </div>
-            <div class="metric-card">
-                <div class="metric-value">{summary.get('max_dd_pct', 'N/A')}</div>
-                <div class="metric-label">Max Drawdown</div>
-            </div>
-            <div class="metric-card">
-                <div class="metric-value">{summary.get('num_trades', 'N/A')}</div>
-                <div class="metric-label">Number of Trades</div>
-            </div>
+{metric_cards}
         </div>
 
         <h2>Performance Metrics</h2>
         <table>
             <tr><th>Metric</th><th>Value</th></tr>
-            <tr><td>Total Return</td><td class="{'positive' if perf.get('total_return', 0) >= 0 else 'negative'}">{perf.get('total_return', 0)*100:.2f}%</td></tr>
-            <tr><td>CAGR</td><td class="{'positive' if perf.get('cagr', 0) >= 0 else 'negative'}">{perf.get('cagr', 0)*100:.2f}%</td></tr>
-            <tr><td>Annual Volatility</td><td>{perf.get('annual_volatility', 0)*100:.2f}%</td></tr>
-            <tr><td>Sharpe Ratio</td><td class="{'positive' if perf.get('sharpe_ratio', 0) >= 1 else 'negative'}">{perf.get('sharpe_ratio', 0):.2f}</td></tr>
-            <tr><td>Sortino Ratio</td><td>{perf.get('sortino_ratio', 0):.2f}</td></tr>
-            <tr><td>Calmar Ratio</td><td>{perf.get('calmar_ratio', 0):.2f}</td></tr>
-            <tr><td>Max Drawdown</td><td class="negative">{perf.get('max_drawdown', 0)*100:.2f}%</td></tr>
-            <tr><td>Max DD Duration</td><td>{perf.get('max_dd_duration', 0)} bars</td></tr>
-            <tr><td>VaR (95%)</td><td class="negative">{perf.get('var_95', 0)*100:.2f}%</td></tr>
-            <tr><td>CVaR (95%)</td><td class="negative">{perf.get('cvar_95', 0)*100:.2f}%</td></tr>
-            <tr><td>Win Rate</td><td>{perf.get('win_rate', 0)*100:.1f}%</td></tr>
-            <tr><td>Profit Factor</td><td>{perf.get('profit_factor', 0):.2f}</td></tr>
-            <tr><td>Number of Trades</td><td>{perf.get('num_trades', 0)}</td></tr>
+{table_rows}
         </table>
 
         <h2>Charts</h2>

@@ -5,7 +5,7 @@ import numpy as np
 import pandas as pd
 
 
-def z_score(series: pd.Series, window: int) -> pd.Series:
+def z_score(series: pd.Series, window: int = 20) -> pd.Series:
     """Rolling z-score: (value - rolling_mean) / rolling_std."""
     rolling_mean = series.rolling(window=window, min_periods=window).mean()
     rolling_std = series.rolling(window=window, min_periods=window).std()

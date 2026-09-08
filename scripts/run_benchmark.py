@@ -34,27 +34,6 @@ from quant.portfolio.construction import PortfolioConstraints
 from quant.strategies import STRATEGY_REGISTRY, create_strategy
 
 
-def _build_execution_config(cfg: dict[str, Any]) -> ExecutionConfig:
-    exec_cfg = cfg.get("execution", {})
-    return ExecutionConfig(
-        commission_bps=float(exec_cfg.get("commission_bps", 2.0)),
-        spread_bps=float(exec_cfg.get("spread_bps", 1.0)),
-        slippage_bps=float(exec_cfg.get("slippage_bps", 2.0)),
-        market_impact_bps=float(exec_cfg.get("market_impact_bps", 0.0)),
-    )
-
-
-def _build_constraints(cfg: dict[str, Any]) -> PortfolioConstraints:
-    pf = cfg.get("portfolio", {})
-    return PortfolioConstraints(
-        max_position=float(pf.get("max_position", 1.0)),
-        max_gross_exposure=float(pf.get("max_gross_exposure", 1.0)),
-        max_net_exposure=float(pf.get("max_net_exposure", 1.0)),
-        long_only=bool(pf.get("long_only", True)),
-        target_volatility=pf.get("target_volatility"),
-    )
-
-
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run cross-strategy benchmark")
     parser.add_argument("--config", default="configs/research.yaml", help="Config file path")

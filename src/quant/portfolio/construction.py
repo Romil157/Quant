@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -204,6 +206,47 @@ def volatility_targeting(
     return _apply_constraints(weights, constraints)
 
 
+def _solve_convex_portfolio(
+    objective: Callable[[np.ndarray], float],
+    x0: np.ndarray,
+    index: pd.Index,
+    constraints: PortfolioConstraints,
+    fallback_weights: np.ndarray | None = None,
+    jacobian: Callable[[np.ndarray], np.ndarray] | None = None,
+    strict: bool = False,
+    method_name: str = "portfolio_optimization",
+) -> pd.Series:
+    """Universal SLSQP convex optimization solver for portfolio allocation models."""
+    n = len(index)
+    upper_bound = min(constraints.max_position, 1.0)
+    bounds = [(0.0, upper_bound) if constraints.long_only else (-upper_bound, upper_bound) for _ in range(n)]
+    cons: list[dict[str, Any]] = [{'type': 'eq', 'fun': lambda w: np.sum(w) - 1.0}]
+    if not constraints.long_only and constraints.max_gross_exposure < np.inf:
+        cons.append({'type': 'ineq', 'fun': lambda w: constraints.max_gross_exposure - np.sum(np.abs(w))})
+
+    result = minimize(
+        objective,
+        x0,
+        jac=jacobian,
+        bounds=bounds,
+        constraints=cons,
+        method='SLSQP',
+        options={'maxiter': 500},
+    )
+
+    if result.success and result.x is not None and not np.isnan(result.x).any() and np.all(np.isfinite(result.x)):
+        weights = pd.Series(list(result.x), index=index, dtype=float)
+    else:
+        fb = fallback_weights if fallback_weights is not None else x0
+        if strict:
+            logger.error("%s_failed: %s (status=%s)", method_name, result.message, result.status)
+            raise RuntimeError(f"{method_name} solver failed: {result.message}")
+        logger.warning("%s_degraded: %s (status=%s)", method_name, result.message, result.status)
+        weights = pd.Series(list(fb), index=index, dtype=float)
+
+    return _apply_constraints(weights, constraints)
+
+
 def risk_parity(
     cov_matrix: pd.DataFrame,
     constraints: PortfolioConstraints | None = None,
@@ -236,26 +279,9 @@ def risk_parity(
     inv_vols = 1.0 / np.sqrt(np.maximum(variances, 1e-8))
     x0 = inv_vols / np.sum(inv_vols)
 
-    upper_bound = min(constraints.max_position, 1.0)
-    bounds = [(0.0, upper_bound) if constraints.long_only else (-upper_bound, upper_bound) for _ in range(n)]
-
-    cons: list[dict[str, object]] = [{'type': 'eq', 'fun': lambda w: np.sum(w) - 1.0}]
-    if not constraints.long_only and constraints.max_gross_exposure < np.inf:
-        cons.append({'type': 'ineq', 'fun': lambda w: constraints.max_gross_exposure - np.sum(np.abs(w))})
-
-    result = minimize(objective, x0, bounds=bounds, constraints=cons, method='SLSQP', options={'maxiter': 500})
-
-    if result.success and result.x is not None and not np.isnan(result.x).any() and np.all(np.isfinite(result.x)):
-        weights = pd.Series(list(result.x), index=cov_matrix.index, dtype=float)
-    else:
-        msg = f"Risk parity solver warning ({result.message}). Using regularized inverse-volatility allocation."
-        if strict:
-            logger.error("risk_parity_failed: %s (status=%s)", result.message, result.status)
-            raise RuntimeError(msg)
-        logger.warning("risk_parity_degraded: %s (status=%s)", result.message, result.status)
-        weights = pd.Series(list(x0), index=cov_matrix.index, dtype=float)
-
-    return _apply_constraints(weights, constraints)
+    return _solve_convex_portfolio(
+        objective, x0, cov_matrix.index, constraints, strict=strict, method_name="risk_parity"
+    )
 
 
 def minimum_variance(
@@ -296,25 +322,9 @@ def minimum_variance(
     def jacobian(weights: np.ndarray) -> np.ndarray:
         return np.asarray(2.0 * (cov @ weights), dtype=float)
 
-    upper_bound = min(constraints.max_position, 1.0)
-    bounds = [(0.0, upper_bound) if constraints.long_only else (-upper_bound, upper_bound) for _ in range(n)]
-    cons: list[dict[str, object]] = [{'type': 'eq', 'fun': lambda w: np.sum(w) - 1.0}]
-    if not constraints.long_only and constraints.max_gross_exposure < np.inf:
-        cons.append({'type': 'ineq', 'fun': lambda w: constraints.max_gross_exposure - np.sum(np.abs(w))})
-
-    result = minimize(objective, x0, jac=jacobian, bounds=bounds, constraints=cons, method='SLSQP', options={'maxiter': 500})
-
-    if result.success and result.x is not None and not np.isnan(result.x).any() and np.all(np.isfinite(result.x)):
-        weights = pd.Series(list(result.x), index=cov_matrix.index, dtype=float)
-    else:
-        msg = f"Minimum variance solver warning ({result.message}). Using analytical estimation."
-        if strict:
-            logger.error("minimum_variance_failed: %s (status=%s)", result.message, result.status)
-            raise RuntimeError(msg)
-        logger.warning("minimum_variance_degraded: %s (status=%s)", result.message, result.status)
-        weights = pd.Series(list(x0), index=cov_matrix.index, dtype=float)
-
-    return _apply_constraints(weights, constraints)
+    return _solve_convex_portfolio(
+        objective, x0, cov_matrix.index, constraints, jacobian=jacobian, strict=strict, method_name="minimum_variance"
+    )
 
 
 def mean_variance(
@@ -359,33 +369,15 @@ def mean_variance(
     except Exception:
         pass
 
-    upper_bound = min(constraints.max_position, 1.0)
-    bounds = [(0.0, upper_bound) if constraints.long_only else (-upper_bound, upper_bound) for _ in range(n)]
-    cons: list[dict[str, object]] = [{'type': 'eq', 'fun': lambda w: np.sum(w) - 1.0}]
-    if not constraints.long_only and constraints.max_gross_exposure < np.inf:
-        cons.append({'type': 'ineq', 'fun': lambda w: constraints.max_gross_exposure - np.sum(np.abs(w))})
-
-    result = minimize(
+    return _solve_convex_portfolio(
         objective,
         x0,
-        jac=jacobian if constraints.transaction_cost_penalty <= 0 else None,
-        bounds=bounds,
-        constraints=cons,
-        method='SLSQP',
-        options={'maxiter': 500},
+        expected_returns.index,
+        constraints,
+        jacobian=jacobian if constraints.transaction_cost_penalty <= 0 else None,
+        strict=strict,
+        method_name="mean_variance",
     )
-
-    if result.success and result.x is not None and not np.isnan(result.x).any() and np.all(np.isfinite(result.x)):
-        weights = pd.Series(list(result.x), index=expected_returns.index, dtype=float)
-    else:
-        msg = f"Mean-variance solver warning ({result.message}). Using analytical estimation."
-        if strict:
-            logger.error("mean_variance_failed: %s (status=%s)", result.message, result.status)
-            raise RuntimeError(msg)
-        logger.warning("mean_variance_degraded: %s (status=%s)", result.message, result.status)
-        weights = pd.Series(list(x0), index=expected_returns.index, dtype=float)
-
-    return _apply_constraints(weights, constraints)
 
 
 def maximum_sharpe(
@@ -423,25 +415,9 @@ def maximum_sharpe(
     sr_guess = excess_ret / volatilities
     x0 = sr_guess / np.sum(sr_guess) if np.sum(sr_guess) > 0 else np.ones(n) / n
 
-    upper_bound = min(constraints.max_position, 1.0)
-    bounds = [(0.0, upper_bound) if constraints.long_only else (-upper_bound, upper_bound) for _ in range(n)]
-    cons: list[dict[str, object]] = [{'type': 'eq', 'fun': lambda w: np.sum(w) - 1.0}]
-    if not constraints.long_only and constraints.max_gross_exposure < np.inf:
-        cons.append({'type': 'ineq', 'fun': lambda w: constraints.max_gross_exposure - np.sum(np.abs(w))})
-
-    result = minimize(neg_sharpe, x0, bounds=bounds, constraints=cons, method='SLSQP', options={'maxiter': 500})
-
-    if result.success and result.x is not None and not np.isnan(result.x).any() and np.all(np.isfinite(result.x)):
-        weights = pd.Series(list(result.x), index=expected_returns.index, dtype=float)
-    else:
-        msg = f"Maximum Sharpe solver warning ({result.message}). Using risk-adjusted estimation."
-        if strict:
-            logger.error("maximum_sharpe_failed: %s (status=%s)", result.message, result.status)
-            raise RuntimeError(msg)
-        logger.warning("maximum_sharpe_degraded: %s (status=%s)", result.message, result.status)
-        weights = pd.Series(list(x0), index=expected_returns.index, dtype=float)
-
-    return _apply_constraints(weights, constraints)
+    return _solve_convex_portfolio(
+        neg_sharpe, x0, expected_returns.index, constraints, strict=strict, method_name="maximum_sharpe"
+    )
 
 
 def hierarchical_risk_parity(
@@ -681,19 +657,9 @@ def maximum_diversification(
         return -weighted_vols / port_vol
 
     x0 = stds / np.sum(stds)
-    upper_bound = min(constraints.max_position, 1.0)
-    bounds = [(0.0, upper_bound) if constraints.long_only else (-upper_bound, upper_bound) for _ in range(n)]
-    cons: list[dict[str, object]] = [{'type': 'eq', 'fun': lambda w: np.sum(w) - 1.0}]
-
-    result = minimize(neg_dr, x0, bounds=bounds, constraints=cons, method='SLSQP', options={'maxiter': 500})
-    if result.success and result.x is not None and not np.isnan(result.x).any():
-        w_series = pd.Series(list(result.x), index=cov_matrix.index, dtype=float)
-    else:
-        if strict:
-            raise RuntimeError(f"Maximum diversification solver failed: {result.message}")
-        w_series = pd.Series(list(x0), index=cov_matrix.index, dtype=float)
-
-    return _apply_constraints(w_series, constraints)
+    return _solve_convex_portfolio(
+        neg_dr, x0, cov_matrix.index, constraints, strict=strict, method_name="maximum_diversification"
+    )
 
 
 def _project_onto_bounded_simplex(weights: pd.Series, max_pos: float, target_sum: float = 1.0) -> pd.Series:

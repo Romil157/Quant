@@ -700,30 +700,19 @@ def create_app(config: ProductionConfig | None = None) -> FastAPI:
     )
     async def compare_models_endpoint(request: MLExperimentRequest):
         """Compare multiple models."""
-        logger = _app_state.get("logger") or get_logger("api")
-
-        try:
-            validate_request_bounds(request.symbols, request.start_date, request.end_date)
-            data = download_data(
-                symbols=request.symbols,
-                start_date=request.start_date,
-                end_date=request.end_date,
-            )
-
-            model_names = ["linear", "ridge", "rf", "gbr"]
-            results = compare_models(
-                data=data,
-                model_names=model_names,
-                task=request.task,
-            )
-
-            return {"results": results.to_dict()}
-
-        except HTTPException:
-            raise
-        except Exception as e:
-            logger.exception("model_comparison_failed", error=str(e))
-            raise HTTPException(status_code=500, detail="Internal server error, see logs") from e
+        validate_request_bounds(request.symbols, request.start_date, request.end_date)
+        data = download_data(
+            symbols=request.symbols,
+            start_date=request.start_date,
+            end_date=request.end_date,
+        )
+        model_names = ["linear", "ridge", "rf", "gbr"]
+        results = compare_models(
+            data=data,
+            model_names=model_names,
+            task=request.task,
+        )
+        return {"results": results.to_dict()}
 
     # Data endpoints
     @app.post(
@@ -732,34 +721,26 @@ def create_app(config: ProductionConfig | None = None) -> FastAPI:
     )
     async def download_data_endpoint(request: DataDownloadRequest):
         """Download market data."""
-        logger = _app_state.get("logger") or get_logger("api")
         metrics = _app_state.get("metrics") or get_metrics_collector()
-
+        validate_request_bounds(request.symbols, request.start_date, request.end_date)
         try:
-            validate_request_bounds(request.symbols, request.start_date, request.end_date)
             data = download_data(
                 symbols=request.symbols,
                 start_date=request.start_date,
                 end_date=request.end_date,
                 provider=request.provider,
             )
-
             for symbol in request.symbols:
                 metrics.record_data_download(request.provider, symbol, "success")
-
             return {
                 "status": "success",
                 "symbols": list(data.keys()),
                 "date_range": f"{request.start_date} to {request.end_date}",
             }
-
-        except HTTPException:
-            raise
-        except Exception as e:
+        except Exception:
             for symbol in request.symbols:
                 metrics.record_data_download(request.provider, symbol, "error")
-            logger.exception("data_download_failed", error=str(e))
-            raise HTTPException(status_code=500, detail="Internal server error, see logs") from e
+            raise
 
     @app.get(
         "/api/v1/data/validate/{symbol}",
@@ -767,21 +748,8 @@ def create_app(config: ProductionConfig | None = None) -> FastAPI:
     )
     async def validate_data_endpoint(symbol: str, start_date: str, end_date: str):
         """Validate data quality."""
-        logger = _app_state.get("logger") or get_logger("api")
-
-        try:
-            validate_request_bounds([symbol], start_date, end_date)
-            start = datetime.fromisoformat(start_date)
-            end = datetime.fromisoformat(end_date)
-
-            result = validate_data(symbol, start, end)
-            return result
-
-        except HTTPException:
-            raise
-        except Exception as e:
-            logger.exception("data_validation_failed", symbol=symbol, error=str(e))
-            raise HTTPException(status_code=500, detail="Internal server error, see logs") from e
+        validate_request_bounds([symbol], start_date, end_date)
+        return validate_data(symbol, datetime.fromisoformat(start_date), datetime.fromisoformat(end_date))
 
     # Config endpoint
     @app.get(
@@ -801,59 +769,53 @@ def create_app(config: ProductionConfig | None = None) -> FastAPI:
     )
     async def optimize_portfolio_endpoint(request: PortfolioOptimizeRequest):
         """Institutional portfolio optimization endpoint."""
-        logger = _app_state.get("logger") or get_logger("api")
-        try:
-            if not request.returns:
-                raise HTTPException(status_code=422, detail="Returns matrix cannot be empty")
-            returns_df = pd.DataFrame(request.returns)
-            if returns_df.empty or returns_df.shape[1] < 1:
-                raise HTTPException(status_code=422, detail="Valid asset returns required")
+        if not request.returns:
+            raise HTTPException(status_code=422, detail="Returns matrix cannot be empty")
+        returns_df = pd.DataFrame(request.returns)
+        if returns_df.empty or returns_df.shape[1] < 1:
+            raise HTTPException(status_code=422, detail="Valid asset returns required")
 
-            constraints = PortfolioConstraints(
-                max_position=request.max_position,
-                long_only=request.long_only,
-                target_return=request.target_return,
-                risk_aversion=request.risk_aversion,
-            )
-            cov_df = returns_df.cov()
-            exp_ret = returns_df.mean() * 252
+        constraints = PortfolioConstraints(
+            max_position=request.max_position,
+            long_only=request.long_only,
+            target_return=request.target_return,
+            risk_aversion=request.risk_aversion,
+        )
+        cov_df = returns_df.cov()
+        exp_ret = returns_df.mean() * 252
 
-            method_str = request.method.lower()
-            if method_str in ("hierarchical_risk_parity", "hrp"):
-                weights = hierarchical_risk_parity(cov_df, constraints)
-            elif method_str in ("minimum_variance", "min_var"):
-                weights = minimum_variance(cov_df, constraints)
-            elif method_str in ("risk_parity", "rp"):
-                weights = risk_parity(cov_df, constraints)
-            elif method_str in ("maximum_sharpe", "max_sharpe"):
-                weights = maximum_sharpe(exp_ret, cov_df, constraints=constraints)
-            elif method_str in ("mean_variance", "mvo"):
-                weights = mean_variance(exp_ret, cov_df, risk_aversion=request.risk_aversion, constraints=constraints)
-            elif method_str in ("mean_cvar", "cvar"):
-                weights = mean_cvar_portfolio(returns_df, constraints=constraints)
-            elif method_str in ("maximum_diversification", "mdp"):
-                weights = maximum_diversification(cov_df, constraints)
-            else:
-                weights = equal_weight(pd.Series(1.0, index=returns_df.columns), constraints)
+        method_map = {
+            "hierarchical_risk_parity": lambda: hierarchical_risk_parity(cov_df, constraints),
+            "hrp": lambda: hierarchical_risk_parity(cov_df, constraints),
+            "minimum_variance": lambda: minimum_variance(cov_df, constraints),
+            "min_var": lambda: minimum_variance(cov_df, constraints),
+            "risk_parity": lambda: risk_parity(cov_df, constraints),
+            "rp": lambda: risk_parity(cov_df, constraints),
+            "maximum_sharpe": lambda: maximum_sharpe(exp_ret, cov_df, constraints=constraints),
+            "max_sharpe": lambda: maximum_sharpe(exp_ret, cov_df, constraints=constraints),
+            "mean_variance": lambda: mean_variance(exp_ret, cov_df, risk_aversion=request.risk_aversion, constraints=constraints),
+            "mvo": lambda: mean_variance(exp_ret, cov_df, risk_aversion=request.risk_aversion, constraints=constraints),
+            "mean_cvar": lambda: mean_cvar_portfolio(returns_df, constraints=constraints),
+            "cvar": lambda: mean_cvar_portfolio(returns_df, constraints=constraints),
+            "maximum_diversification": lambda: maximum_diversification(cov_df, constraints),
+            "mdp": lambda: maximum_diversification(cov_df, constraints),
+        }
+        alloc_fn = method_map.get(request.method.lower())
+        weights = alloc_fn() if alloc_fn else equal_weight(pd.Series(1.0, index=returns_df.columns), constraints)
 
-            w_vec = weights.to_numpy()
-            cov_mat = cov_df.to_numpy()
-            port_ret = float(w_vec @ exp_ret.to_numpy())
-            port_vol = float(np.sqrt(max(1e-12, float(w_vec @ cov_mat @ w_vec))) * np.sqrt(252))
-            sr = float(port_ret / port_vol) if port_vol > 0 else 0.0
+        w_vec = weights.to_numpy()
+        cov_mat = cov_df.to_numpy()
+        port_ret = float(w_vec @ exp_ret.to_numpy())
+        port_vol = float(np.sqrt(max(1e-12, float(w_vec @ cov_mat @ w_vec))) * np.sqrt(252))
+        sr = float(port_ret / port_vol) if port_vol > 0 else 0.0
 
-            return PortfolioOptimizeResponse(
-                weights=weights.to_dict(),
-                expected_annual_return=port_ret,
-                annual_volatility=port_vol,
-                sharpe_ratio=sr,
-                status="success",
-            )
-        except HTTPException:
-            raise
-        except Exception as e:
-            logger.exception("portfolio_optimization_failed", error=str(e))
-            raise HTTPException(status_code=500, detail="Internal server error during optimization") from e
+        return PortfolioOptimizeResponse(
+            weights=weights.to_dict(),
+            expected_annual_return=port_ret,
+            annual_volatility=port_vol,
+            sharpe_ratio=sr,
+            status="success",
+        )
 
     # Institutional Factor Risk Decomposition Endpoint
     @app.post(
@@ -863,37 +825,25 @@ def create_app(config: ProductionConfig | None = None) -> FastAPI:
     )
     async def factor_risk_endpoint(request: FactorRiskRequest):
         """Statistical PCA factor risk decomposition endpoint."""
-        logger = _app_state.get("logger") or get_logger("api")
-        try:
-            if not request.returns:
-                raise HTTPException(status_code=422, detail="Returns matrix cannot be empty")
-            returns_df = pd.DataFrame(request.returns)
-            if returns_df.empty or returns_df.shape[1] < 2:
-                raise HTTPException(status_code=422, detail="Multi-asset returns (>= 2 assets) required")
+        if not request.returns:
+            raise HTTPException(status_code=422, detail="Returns matrix cannot be empty")
+        returns_df = pd.DataFrame(request.returns)
+        if returns_df.empty or returns_df.shape[1] < 2:
+            raise HTTPException(status_code=422, detail="Multi-asset returns (>= 2 assets) required")
 
-            if request.weights:
-                weights = pd.Series(request.weights)
-            else:
-                n = returns_df.shape[1]
-                weights = pd.Series(1.0 / n, index=returns_df.columns)
+        weights = pd.Series(request.weights) if request.weights else pd.Series(1.0 / returns_df.shape[1], index=returns_df.columns)
+        model = StatisticalFactorRiskModel(n_factors=request.n_factors)
+        model.fit(returns_df)
+        res = model.decompose_risk(weights)
 
-            model = StatisticalFactorRiskModel(n_factors=request.n_factors)
-            model.fit(returns_df)
-            res = model.decompose_risk(weights)
-
-            return FactorRiskResponse(
-                factor_names=model.factor_names,
-                portfolio_factor_exposures=res.portfolio_factor_exposures.to_dict(),
-                systematic_risk_pct=res.systematic_risk_pct,
-                idiosyncratic_risk_pct=res.idiosyncratic_risk_pct,
-                factor_risk_contributions=res.factor_risk_contributions.to_dict(),
-                total_volatility=float(np.sqrt(res.total_variance) * np.sqrt(252)),
-            )
-        except HTTPException:
-            raise
-        except Exception as e:
-            logger.exception("factor_risk_failed", error=str(e))
-            raise HTTPException(status_code=500, detail="Internal server error during factor analysis") from e
+        return FactorRiskResponse(
+            factor_names=model.factor_names,
+            portfolio_factor_exposures=res.portfolio_factor_exposures.to_dict(),
+            systematic_risk_pct=res.systematic_risk_pct,
+            idiosyncratic_risk_pct=res.idiosyncratic_risk_pct,
+            factor_risk_contributions=res.factor_risk_contributions.to_dict(),
+            total_volatility=float(np.sqrt(res.total_variance) * np.sqrt(252)),
+        )
 
     # Institutional Stress Testing Endpoint
     @app.post(
@@ -903,47 +853,31 @@ def create_app(config: ProductionConfig | None = None) -> FastAPI:
     )
     async def risk_stress_endpoint(request: StressTestRequest):
         """Multi-scenario stress testing endpoint."""
-        logger = _app_state.get("logger") or get_logger("api")
-        try:
-            from dataclasses import dataclass
+        from dataclasses import dataclass
 
-            @dataclass
-            class _ApiMockPos:
-                symbol: str
-                market_value: float
+        @dataclass
+        class _ApiMockPos:
+            symbol: str
+            market_value: float
 
-            positions = {
-                s: _ApiMockPos(symbol=s, market_value=v)
-                for s, v in request.positions.items()
-            }
-            prices = dict.fromkeys(request.positions, 1.0)
-            port_values = pd.Series([request.portfolio_value])
-            returns = pd.Series([0.001, -0.002, 0.001])
-
-            engine = RiskEngine()
-            df = engine.run_stress_tests(
-                portfolio_values=port_values,
-                returns=returns,
-                positions=positions,
-                prices=prices,
-                sector_map=request.sector_map,
+        positions = {s: _ApiMockPos(symbol=s, market_value=v) for s, v in request.positions.items()}
+        df = RiskEngine().run_stress_tests(
+            portfolio_values=pd.Series([request.portfolio_value]),
+            returns=pd.Series([0.001, -0.002, 0.001]),
+            positions=positions,
+            prices=dict.fromkeys(request.positions, 1.0),
+            sector_map=request.sector_map,
+        )
+        return [
+            StressScenarioResponse(
+                scenario=str(row["scenario"]),
+                base_value=float(row["base_value"]),
+                stressed_value=float(row["stressed_value"]),
+                pnl=float(row["pnl"]),
+                pnl_pct=float(row["pnl_pct"]),
             )
-
-            results: list[StressScenarioResponse] = []
-            for _, row in df.iterrows():
-                results.append(StressScenarioResponse(
-                    scenario=str(row["scenario"]),
-                    base_value=float(row["base_value"]),
-                    stressed_value=float(row["stressed_value"]),
-                    pnl=float(row["pnl"]),
-                    pnl_pct=float(row["pnl_pct"]),
-                ))
-            return results
-        except HTTPException:
-            raise
-        except Exception as e:
-            logger.exception("stress_test_failed", error=str(e))
-            raise HTTPException(status_code=500, detail="Internal server error during stress testing") from e
+            for _, row in df.iterrows()
+        ]
 
     # Institutional Triple-Barrier Labeling Endpoint
     @app.post(
@@ -953,55 +887,32 @@ def create_app(config: ProductionConfig | None = None) -> FastAPI:
     )
     async def triple_barrier_endpoint(request: TripleBarrierRequest):
         """Triple-barrier labeling endpoint."""
-        logger = _app_state.get("logger") or get_logger("api")
-        try:
-            if len(request.prices) < 5:
-                raise HTTPException(status_code=422, detail="At least 5 price observations required")
+        if len(request.prices) < 5:
+            raise HTTPException(status_code=422, detail="At least 5 price observations required")
 
-            if request.timestamps and len(request.timestamps) == len(request.prices):
-                idx = pd.to_datetime(request.timestamps)
-            else:
-                idx = pd.date_range("2026-01-01", periods=len(request.prices), freq="D")
+        idx = pd.to_datetime(request.timestamps) if request.timestamps and len(request.timestamps) == len(request.prices) else pd.date_range("2026-01-01", periods=len(request.prices), freq="D")
+        df = triple_barrier_labeling(
+            prices=pd.Series(request.prices, index=idx),
+            pt_sl=(request.pt, request.sl),
+            holding_period=request.holding_period,
+        )
 
-            price_series = pd.Series(request.prices, index=idx)
-            df = triple_barrier_labeling(
-                prices=price_series,
-                pt_sl=(request.pt, request.sl),
-                holding_period=request.holding_period,
+        touches = [
+            BarrierTouchRecord(
+                event_time=str(ev_time),
+                touch_time=str(row["touch_time"]),
+                touch_return=float(row["touch_return"]),
+                label=int(row["label"]),
             )
-
-            touches: list[BarrierTouchRecord] = []
-            pos_count = 0
-            neg_count = 0
-            vert_count = 0
-
-            for ev_time, row in df.iterrows():
-                lbl = int(row["label"])
-                if lbl == 1:
-                    pos_count += 1
-                elif lbl == -1:
-                    neg_count += 1
-                else:
-                    vert_count += 1
-
-                touches.append(BarrierTouchRecord(
-                    event_time=str(ev_time),
-                    touch_time=str(row["touch_time"]),
-                    touch_return=float(row["touch_return"]),
-                    label=lbl,
-                ))
-
-            return TripleBarrierResponse(
-                touches=touches,
-                positive_touches=pos_count,
-                negative_touches=neg_count,
-                vertical_touches=vert_count,
-            )
-        except HTTPException:
-            raise
-        except Exception as e:
-            logger.exception("triple_barrier_failed", error=str(e))
-            raise HTTPException(status_code=500, detail="Internal server error during labeling") from e
+            for ev_time, row in df.iterrows()
+        ]
+        labels = df["label"].astype(int)
+        return TripleBarrierResponse(
+            touches=touches,
+            positive_touches=int((labels == 1).sum()),
+            negative_touches=int((labels == -1).sum()),
+            vertical_touches=int((labels == 0).sum()),
+        )
 
     return app
 
