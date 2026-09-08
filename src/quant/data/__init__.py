@@ -17,6 +17,7 @@ from quant.data.calendar import (
     get_settlement_date,
     is_muhurat_trading_day,
 )
+from quant.data.providers.bhavcopy import NSEBhavcopyProvider
 from quant.data.providers.factory import ProviderFactory
 from quant.data.validation import validate_ohlc_relationships
 
@@ -29,6 +30,7 @@ __all__ = [
     "NSEHolidayCalendar",
     "is_muhurat_trading_day",
     "get_settlement_date",
+    "NSEBhavcopyProvider",
 ]
 
 

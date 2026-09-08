@@ -2,6 +2,7 @@
 from pathlib import Path
 
 from quant.data.providers.base import MarketDataProvider
+from quant.data.providers.bhavcopy import NSEBhavcopyProvider
 from quant.data.providers.mock import MockProvider
 from quant.data.providers.parquet import ParquetProvider
 from quant.data.providers.yfinance_provider import YFinanceProvider
@@ -26,6 +27,8 @@ class ProviderFactory:
             return ParquetProvider(data_root=data_root, **kwargs)
         elif provider_type == "yfinance":
             return YFinanceProvider(**kwargs)
+        elif provider_type in ("bhavcopy", "nse_bhavcopy"):
+            return NSEBhavcopyProvider(**kwargs)
         else:
             raise ValueError(f"Unknown provider type: {provider_type}")
 
