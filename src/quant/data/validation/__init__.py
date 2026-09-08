@@ -172,7 +172,12 @@ def validate_no_duplicate_timestamps(df: pd.DataFrame) -> ValidationResult:
     return result
 
 
-def validate_no_missing_timestamps(df: pd.DataFrame, freq: str = "B") -> ValidationResult:
+def validate_no_missing_timestamps(
+    df: pd.DataFrame,
+    freq: str = "B",
+    exclude_holidays: bool = False,
+    holidays: list | set | pd.DatetimeIndex | None = None,
+) -> ValidationResult:
     """Validate no missing timestamps in the expected business day frequency."""
     result = ValidationResult()
     try:
@@ -188,6 +193,17 @@ def validate_no_missing_timestamps(df: pd.DataFrame, freq: str = "B") -> Validat
 
     # Generate expected business days
     expected = pd.date_range(start=ts_index[0], end=ts_index[-1], freq=freq)
+    if exclude_holidays:
+        if holidays is None:
+            try:
+                from quant.data.calendar import NSEHolidayCalendar
+                cal = NSEHolidayCalendar()
+                holidays = cal.holidays(start=ts_index[0], end=ts_index[-1])
+            except Exception:
+                holidays = []
+        holiday_set = set(pd.to_datetime(holidays))
+        expected = pd.DatetimeIndex([d for d in expected if d not in holiday_set])
+
     actual = set(ts_index)
     missing = expected.difference(actual)
     missing_count = len(missing)
@@ -237,31 +253,36 @@ def validate_extreme_outliers(
     df: pd.DataFrame,
     price_col: str = "close",
     z_threshold: float = 5.0,
+    use_returns: bool = False,
 ) -> ValidationResult:
-    """Validate extreme price outliers using Z-score."""
+    """Validate extreme price or return outliers using Z-score."""
     result = ValidationResult()
     if price_col not in df.columns:
         result.add_error(f"Price column '{price_col}' not found")
         return result
 
-    prices = df[price_col].dropna()
-    if len(prices) < 3:
+    series = df[price_col].dropna()
+    if use_returns:
+        series = series.pct_change().dropna()
+
+    if len(series) < 3:
         result.add_metric("outlier_count", 0)
         return result
 
-    mean = prices.mean()
-    std = prices.std()
+    mean = series.mean()
+    std = series.std()
     if std == 0:
         result.add_metric("outlier_count", 0)
         return result
 
-    z_scores = np.abs((prices - mean) / std)
+    z_scores = np.abs((series - mean) / std)
     outliers = z_scores > z_threshold
     outlier_count = int(outliers.sum())
 
     if outlier_count > 0:
+        target_name = f"{price_col} returns" if use_returns else price_col
         result.is_valid = False
-        result.add_error(f"{outlier_count} extreme outlier(s) in {price_col} (z > {z_threshold})")
+        result.add_error(f"{outlier_count} extreme outlier(s) in {target_name} (z > {z_threshold})")
         result.add_metric("outlier_count", outlier_count)
     else:
         result.add_metric("outlier_count", 0)
