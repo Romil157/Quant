@@ -81,10 +81,11 @@ class ExecutionSimulator:
             if band is not None and band > 0:
                 upper_circuit = prev_close * (1.0 + band)
                 lower_circuit = prev_close * (1.0 - band)
-                if order.side == OrderSide.BUY and market_price >= upper_circuit:
+                eps = 1e-7
+                if order.side == OrderSide.BUY and market_price >= (upper_circuit - eps):
                     # Locked at upper circuit; no sellers available
                     return None
-                if order.side == OrderSide.SELL and market_price <= lower_circuit:
+                if order.side == OrderSide.SELL and market_price <= (lower_circuit + eps):
                     # Locked at lower circuit; no buyers available
                     return None
 
@@ -132,9 +133,10 @@ class ExecutionSimulator:
             if band is not None and band > 0:
                 upper_circuit = prev_close * (1.0 + band)
                 lower_circuit = prev_close * (1.0 - band)
-                if order.side == OrderSide.BUY and exec_price >= upper_circuit:
+                eps = 1e-7
+                if order.side == OrderSide.BUY and exec_price >= (upper_circuit - eps):
                     return None
-                if order.side == OrderSide.SELL and exec_price <= lower_circuit:
+                if order.side == OrderSide.SELL and exec_price <= (lower_circuit + eps):
                     return None
 
         # Determine fill quantity
@@ -255,6 +257,38 @@ class AlmgrenChrissExecutor:
         self.gamma = float(gamma)
         self.risk_aversion = float(risk_aversion)
         self.tau = self.time_horizon / self.n_steps
+
+    @classmethod
+    def calibrate_from_adv(
+        cls,
+        total_shares: float,
+        adv: float,
+        annual_volatility: float = 0.20,
+        time_horizon: float = 1.0,
+        n_steps: int = 10,
+        risk_aversion: float = 1e-5,
+    ) -> AlmgrenChrissExecutor:
+        """
+        Calibrate eta and gamma impact coefficients from empirical NSE ADV data.
+
+        Recalibrates market impact parameters against Indian equity liquidity profiles:
+        - daily_sigma = annual_volatility / sqrt(252)
+        - eta ~ (0.10 * daily_sigma) / (0.01 * adv)
+        - gamma ~ (0.05 * daily_sigma) / adv
+        """
+        daily_sigma = float(annual_volatility / np.sqrt(252.0))
+        safe_adv = max(10_000.0, float(adv))
+        eta = float((0.10 * daily_sigma) / (0.01 * safe_adv))
+        gamma = float((0.05 * daily_sigma) / safe_adv)
+        return cls(
+            total_shares=total_shares,
+            time_horizon=time_horizon,
+            n_steps=n_steps,
+            sigma=daily_sigma,
+            eta=eta,
+            gamma=gamma,
+            risk_aversion=risk_aversion,
+        )
 
     def calculate_trajectory(self) -> pd.DataFrame:
         """Calculate the optimal inventory holding path and trading schedule.

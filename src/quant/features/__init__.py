@@ -4,6 +4,8 @@ from __future__ import annotations
 from quant.features.microstructure import (
     amihud_illiquidity,
     bid_ask_spread,
+    delivery_conviction_signal,
+    delivery_percentage,
     kyle_lambda,
     order_flow_imbalance,
     relative_spread,
@@ -105,4 +107,6 @@ __all__ = [
     "volume_change",
     "volume_z_score",
     "volume_moving_average",
+    "delivery_percentage",
+    "delivery_conviction_signal",
 ]

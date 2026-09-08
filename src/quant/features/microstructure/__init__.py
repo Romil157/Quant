@@ -104,11 +104,16 @@ def roll_measure(
 def order_flow_imbalance(
     buy_volume: pd.Series,
     sell_volume: pd.Series,
-    window: int,
+    window: int = 1,
 ) -> pd.Series:
-    """Order flow imbalance: (buy_vol - sell_vol) / (buy_vol + sell_vol)."""
-    total = buy_volume + sell_volume
-    return (buy_volume - sell_volume) / total.replace(0, np.nan)
+    """Order flow imbalance: (buy_vol - sell_vol) / (buy_vol + sell_vol) over rolling window."""
+    net_vol = buy_volume - sell_volume
+    total_vol = buy_volume + sell_volume
+    if window > 1:
+        net_rolling = net_vol.rolling(window=window, min_periods=1).sum()
+        total_rolling = total_vol.rolling(window=window, min_periods=1).sum()
+        return net_rolling / total_rolling.replace(0, np.nan)
+    return net_vol / total_vol.replace(0, np.nan)
 
 
 def volume_change(volumes: pd.Series, window: int = 1) -> pd.Series:
@@ -126,3 +131,28 @@ def volume_z_score(volumes: pd.Series, window: int) -> pd.Series:
 def volume_moving_average(volumes: pd.Series, window: int) -> pd.Series:
     """Volume moving average."""
     return volumes.rolling(window=window, min_periods=window).mean()
+
+
+def delivery_percentage(delivery_volume: pd.Series, total_volume: pd.Series) -> pd.Series:
+    """
+    Fraction of traded volume settled by physical delivery vs squared off intraday (0.0 to 1.0).
+
+    In Indian equity markets (NSE/BSE), high delivery percentage indicates institutional
+    accumulation/conviction, whereas low delivery percentage indicates speculative intraday churn.
+    """
+    return (delivery_volume / total_volume.replace(0, np.nan)).clip(lower=0.0, upper=1.0)
+
+
+def delivery_conviction_signal(
+    delivery_pct: pd.Series,
+    baseline_window: int = 20,
+) -> pd.Series:
+    """
+    Standardized delivery conviction signal relative to its rolling baseline.
+
+    Positive values indicate delivery percentage significantly above historical norm
+    (institutional accumulation signal).
+    """
+    rolling_mean = delivery_pct.rolling(window=baseline_window, min_periods=max(1, baseline_window // 2)).mean()
+    rolling_std = delivery_pct.rolling(window=baseline_window, min_periods=max(1, baseline_window // 2)).std()
+    return (delivery_pct - rolling_mean) / rolling_std.replace(0, np.nan)
