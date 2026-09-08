@@ -3,10 +3,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime
-from enum import Enum
+from enum import Enum, StrEnum
+
+from quant.backtest.india_costs import TradeCostBreakdown, TradeType
 
 
-class OrderSide(Enum):
+class OrderSide(StrEnum):
     BUY = "buy"
     SELL = "sell"
 
@@ -39,6 +41,8 @@ class Order:
     filled_quantity: float = 0.0
     avg_fill_price: float = 0.0
     commission: float = 0.0
+    trade_type: TradeType = TradeType.EQUITY_DELIVERY
+    is_option_exercise: bool = False
 
     def __post_init__(self):
         if self.order_id is None:
@@ -66,6 +70,8 @@ class Fill:
     timestamp: datetime
     commission: float = 0.0
     fill_id: str | None = None
+    cost_breakdown: TradeCostBreakdown | None = None
+    trade_type: TradeType = TradeType.EQUITY_DELIVERY
 
     def __post_init__(self):
         if self.fill_id is None:
@@ -155,7 +161,11 @@ class Portfolio:
                 pos.avg_price = price if pos.quantity != 0 else 0.0
             else:
                 # Partial close
-                realized = quantity * (price - pos.avg_price) if pos.quantity > 0 else quantity * (pos.avg_price - price)
+                closed_qty = abs(quantity)
+                if pos.quantity > 0:
+                    realized = closed_qty * (price - pos.avg_price)
+                else:
+                    realized = closed_qty * (pos.avg_price - price)
                 pos.realized_pnl += realized
                 pos.quantity += quantity
 

@@ -23,7 +23,7 @@ providers:
     asset_class: equities
 
 research:
-  universe: ["SPY", "QQQ", "IWM", "EFA", "EEM"]
+  universe: ["NIFTYBEES.NS", "JUNIORBEES.NS", "BANKBEES.NS", "GOLDBEES.NS", "LIQUIDBEES.NS"]
   start_date: "2018-01-01"
   end_date: "2024-12-31"
   timeframe: "1d"

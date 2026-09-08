@@ -58,6 +58,10 @@ def create_multisymbol_data(symbols: list[str], days: int = 120) -> dict[str, pd
         ConstructionMethod.MINIMUM_VARIANCE,
         ConstructionMethod.MEAN_VARIANCE,
         ConstructionMethod.MAXIMUM_SHARPE,
+        ConstructionMethod.HIERARCHICAL_RISK_PARITY,
+        ConstructionMethod.MAXIMUM_DIVERSIFICATION,
+        ConstructionMethod.MEAN_CVAR,
+        ConstructionMethod.BLACK_LITTERMAN,
     ],
 )
 def test_all_construction_methods_execute_in_engine(method: ConstructionMethod):

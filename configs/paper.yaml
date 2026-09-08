@@ -24,15 +24,16 @@ paper_trading:
   broker: "simulated"
   account_id: "paper_account_001"
   initial_capital: 100000
-  base_currency: "USD"
+  base_currency: "INR"
   
-  # Market hours (US Eastern Time)
-  market_open: "09:30"
-  market_close: "16:00"
-  timezone: "America/New_York"
+  # Market hours (Indian Standard Time)
+  market_open: "09:15"
+  market_close: "15:30"
+  timezone: "Asia/Kolkata"
   
   # Execution simulation
   execution:
+    use_indian_costs: true
     commission_bps: 2.0
     spread_bps: 1.0
     slippage_bps: 2.0
@@ -51,7 +52,7 @@ paper_trading:
   # Data feed
   data:
     provider: "mock"
-    symbols: ["SPY", "QQQ", "IWM"]
+    symbols: ["NIFTYBEES.NS", "BANKBEES.NS", "JUNIORBEES.NS"]
     timeframe: "1m"
     
   # Monitoring

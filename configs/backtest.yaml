@@ -27,7 +27,7 @@ backtest:
   end: "2024-12-31"
   timeframe: "1d"
   initial_capital: 1000000
-  base_currency: "USD"
+  base_currency: "INR"
 
 strategy:
   name: "momentum"
@@ -45,10 +45,12 @@ portfolio:
   long_only: true
 
 execution:
+  use_indian_costs: true
   commission_bps: 2.0
   spread_bps: 1.0
   slippage_bps: 2.0
   market_impact_bps: 0.0
+  circuit_breaker_band_pct: 0.20
 
 risk:
   max_drawdown: 0.20
@@ -68,8 +70,8 @@ risk:
       vol_shock: 2.0
 
 benchmarks:
-  - "SPY"
-  - "CASH"
+  - "NIFTYBEES.NS"
+  - "LIQUIDBEES.NS"
 
 output:
   save_trades: true

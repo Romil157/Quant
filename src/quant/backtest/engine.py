@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import date, datetime
 
 import numpy as np
 import pandas as pd
 
 from quant.backtest.execution import ExecutionConfig, ExecutionSimulator
+from quant.backtest.india_costs import TradeType
 from quant.backtest.types import (
     Account,
     Fill,
@@ -21,9 +22,13 @@ from quant.backtest.types import (
 from quant.portfolio.construction import (
     ConstructionMethod,
     PortfolioConstraints,
+    black_litterman,
     equal_weight,
+    hierarchical_risk_parity,
     inverse_volatility,
+    maximum_diversification,
     maximum_sharpe,
+    mean_cvar_portfolio,
     mean_variance,
     minimum_variance,
     risk_parity,
@@ -52,6 +57,13 @@ class BacktestConfig:
 
     # Benchmark
     benchmark_symbols: list[str] = field(default_factory=list)
+
+    # Financing and Carry
+    borrow_fee_bps: float = 0.0
+    cash_interest_bps: float = 0.0
+    margin_interest_bps: float = 0.0
+    lot_size: int = 1
+    min_order_notional: float = 0.0
 
 
 class Strategy:
@@ -84,8 +96,10 @@ class BacktestEngine:
         self.current_prices: dict[str, float] = {}
         self.current_bid: dict[str, float] = {}
         self.current_ask: dict[str, float] = {}
-        # Price history for volatility/covariance calculations
+        # Price and volume history for volatility/covariance/impact calculations
         self.price_history: dict[str, list[float]] = {}
+        self.current_volume: dict[str, float] = {}
+        self.volume_history: dict[str, list[float]] = {}
 
         # History
         self.orders: list[Order] = []
@@ -102,6 +116,10 @@ class BacktestEngine:
         # Strategy & validation tracking
         self.strategy: Strategy | None = None
         self.target_weights_history: list[dict[str, float]] = []
+
+        # Indian statutory DP charge tracking (per scrip per sell day)
+        self._delivery_scrips_sold_today: set[str] = set()
+        self._current_trade_date: date | None = None
 
     def set_strategy(self, strategy: Strategy) -> None:
         self.strategy = strategy
@@ -134,6 +152,10 @@ class BacktestEngine:
         for timestamp_raw, bar_data in aligned_data.iterrows():
             ts: datetime = timestamp_raw if isinstance(timestamp_raw, datetime) else pd.Timestamp(timestamp_raw).to_pydatetime()
             self.current_time = ts
+            bar_d = ts.date()
+            if self._current_trade_date != bar_d:
+                self._current_trade_date = bar_d
+                self._delivery_scrips_sold_today.clear()
             self._update_market_data(bar_data)
 
             # Mark to market
@@ -141,6 +163,11 @@ class BacktestEngine:
 
             # Risk checks
             self._check_risk_limits()
+
+            # Synchronize current open positions with strategy
+            if hasattr(self.strategy, "update_positions"):
+                active_pos_map = {s: p.quantity for s, p in self.portfolio.positions.items() if p.quantity != 0}
+                self.strategy.update_positions(active_pos_map)
 
             # Generate signals - convert Series to DataFrame for strategy
             bar_df = bar_data.to_frame().T
@@ -164,10 +191,15 @@ class BacktestEngine:
         return results
 
     def _align_data(self, data: dict[str, pd.DataFrame]) -> pd.DataFrame:
-        """Align multi-symbol data to common timeline."""
-        # Use first symbol's index as base
-        base_symbol = list(data.keys())[0]
-        base_index = data[base_symbol].index
+        """Align multi-symbol data to common timeline using union of dates."""
+        all_indices = [df.index for df in data.values() if len(df) > 0]
+        if not all_indices:
+            return pd.DataFrame()
+
+        base_index = all_indices[0]
+        for idx in all_indices[1:]:
+            base_index = base_index.union(idx)
+        base_index = base_index.sort_values()
 
         # Reindex all to base index (forward fill)
         aligned = {}
@@ -187,6 +219,8 @@ class BacktestEngine:
 
             if field == 'close':
                 self.current_prices[symbol] = bar_data[col]
+            elif field == 'volume':
+                self.current_volume[symbol] = bar_data[col]
             elif field == 'bid':
                 self.current_bid[symbol] = bar_data[col]
             elif field == 'ask':
@@ -199,11 +233,16 @@ class BacktestEngine:
             if symbol not in self.current_ask:
                 self.current_ask[symbol] = self.current_prices[symbol] * 1.0001
 
-        # Update price history for volatility/covariance calculations
+        # Update price and volume history for volatility/covariance/impact calculations
         for symbol, price in self.current_prices.items():
             if symbol not in self.price_history:
                 self.price_history[symbol] = []
             self.price_history[symbol].append(price)
+
+        for symbol, vol in self.current_volume.items():
+            if symbol not in self.volume_history:
+                self.volume_history[symbol] = []
+            self.volume_history[symbol].append(vol)
 
     def _check_risk_limits(self) -> None:
         """Check and enforce risk limits."""
@@ -301,6 +340,12 @@ class BacktestEngine:
         active_signals = signals[signals != 0]
 
         if len(active_signals) == 0:
+            closing_symbols = [
+                s for s in signals.index
+                if signals[s] == 0 and self.portfolio.positions.get(s) and self.portfolio.positions[s].quantity != 0
+            ]
+            if closing_symbols:
+                return pd.Series(0.0, index=closing_symbols)
             return pd.Series(dtype=float)
 
         symbols = list(active_signals.index)
@@ -369,17 +414,55 @@ class BacktestEngine:
             risk_free_rate = getattr(constraints, 'risk_free_rate', 0.0)
             return maximum_sharpe(expected_returns, cov_df, risk_free_rate, constraints)
 
+        elif method == ConstructionMethod.HIERARCHICAL_RISK_PARITY:
+            cov_df = self._get_rolling_covariance(symbols, window=60)
+            return hierarchical_risk_parity(cov_df, constraints)
+
+        elif method == ConstructionMethod.MAXIMUM_DIVERSIFICATION:
+            cov_df = self._get_rolling_covariance(symbols, window=60)
+            return maximum_diversification(cov_df, constraints)
+
+        elif method == ConstructionMethod.MEAN_CVAR:
+            returns_dict: dict[str, pd.Series] = {}
+            for s in symbols:
+                if s in self.price_history and len(self.price_history[s]) > 1:
+                    returns_dict[s] = pd.Series(self.price_history[s]).pct_change().dropna().iloc[-60:]
+            returns_df = pd.DataFrame(returns_dict).dropna()
+            if len(returns_df) >= 10:
+                alpha = getattr(constraints, 'confidence_level', 0.95)
+                target_ret = getattr(constraints, 'target_return', None)
+                return mean_cvar_portfolio(returns_df, alpha=alpha, target_return=target_ret, constraints=constraints)
+            cov_df = self._get_rolling_covariance(symbols, window=60)
+            return minimum_variance(cov_df, constraints)
+
+        elif method == ConstructionMethod.BLACK_LITTERMAN:
+            cov_df = self._get_rolling_covariance(symbols, window=60)
+            mkt_w = pd.Series(1.0 / len(symbols), index=symbols)
+            p_mat = np.eye(len(symbols))
+            exp_ret = self._get_rolling_expected_returns(symbols, window=60)
+            q_vec = exp_ret.to_numpy()
+            return black_litterman(cov_df, mkt_w, p_mat, q_vec, constraints=constraints)
+
         else:
             # Default to equal weight
             return equal_weight(active_signals, constraints)
 
     def _rebalance(self, target_weights: pd.Series) -> None:
-        """Rebalance portfolio to target weights."""
+        """Rebalance portfolio to target weights, liquidating any dropped open positions."""
+        if len(target_weights) == 0:
+            return
+
         current_value = self.portfolio.total_value
 
-        for symbol_raw, target_weight_raw in target_weights.items():
+        # Union of target weights and currently held non-zero positions
+        all_symbols = set(target_weights.index) | {s for s, p in self.portfolio.positions.items() if p.quantity != 0}
+
+        sells: list[Order] = []
+        buys: list[Order] = []
+
+        for symbol_raw in all_symbols:
             symbol: str = str(symbol_raw)
-            target_weight: float = float(target_weight_raw)
+            target_weight: float = float(target_weights.get(symbol_raw, 0.0))
             target_value = current_value * target_weight
             current_pos = self.portfolio.get_position(symbol)
             current_value_pos = current_pos.market_value
@@ -389,7 +472,11 @@ class BacktestEngine:
             if abs(diff) > current_value * 0.001:  # 10 bps threshold
                 price = self.current_prices.get(symbol, 0.0)
                 if price > 0:
+                    if self.config.min_order_notional > 0 and abs(diff) < self.config.min_order_notional:
+                        continue
                     qty = diff / price
+                    if self.config.lot_size > 1:
+                        qty = round(qty / self.config.lot_size) * self.config.lot_size
 
                     if qty != 0:
                         side = OrderSide.BUY if qty > 0 else OrderSide.SELL
@@ -400,8 +487,16 @@ class BacktestEngine:
                             order_type=OrderType.MARKET,
                             timestamp=self.current_time,
                         )
+                        if side == OrderSide.SELL:
+                            sells.append(order)
+                        else:
+                            buys.append(order)
 
-                        self._submit_order(order)
+        # Execute sells first to release cash, then buys
+        for order in sells:
+            self._submit_order(order)
+        for order in buys:
+            self._submit_order(order)
 
     def _submit_order(self, order: Order) -> None:
         """Submit order for execution."""
@@ -417,7 +512,37 @@ class BacktestEngine:
             order.status = OrderStatus.REJECTED
             return
 
-        fill = self.execution.simulate_fill(order, price, bid, ask)
+        vol = self.current_volume.get(order.symbol, 0.0)
+        vol_hist = self.volume_history.get(order.symbol, [])
+        adv = float(np.mean(vol_hist[-20:])) if len(vol_hist) >= 1 else vol
+
+        # DP charge gating for delivery sell: applies once per scrip per day
+        is_first_sell_of_day = False
+        trade_type = getattr(order, "trade_type", TradeType.EQUITY_DELIVERY)
+        if (
+            order.side == OrderSide.SELL
+            and trade_type == TradeType.EQUITY_DELIVERY
+            and order.symbol not in self._delivery_scrips_sold_today
+        ):
+            is_first_sell_of_day = True
+            self._delivery_scrips_sold_today.add(order.symbol)
+
+        # Previous close price for exchange circuit breaker detection
+        prev_close = None
+        if order.symbol in self.price_history and len(self.price_history[order.symbol]) > 1:
+            prev_close = self.price_history[order.symbol][-2]
+
+        fill = self.execution.simulate_fill(
+            order,
+            price,
+            bid,
+            ask,
+            volume=vol,
+            adv=adv,
+            timestamp=self.current_time,
+            prev_close=prev_close,
+            is_last_sell_of_day_for_scrip=is_first_sell_of_day,
+        )
 
         if fill:
             self._process_fill(fill, order)
@@ -446,7 +571,26 @@ class BacktestEngine:
         self.portfolio.update_position(fill.symbol, qty, fill.price)
 
     def _record_state(self) -> None:
-        """Record current portfolio state."""
+        """Record current portfolio state with daily carry and financing accruals."""
+        # Daily short borrow fee deduction
+        if self.config.borrow_fee_bps > 0:
+            short_market_value = sum(
+                abs(pos.market_value)
+                for pos in self.portfolio.positions.values()
+                if pos.quantity < 0
+            )
+            if short_market_value > 0:
+                daily_borrow_cost = short_market_value * (self.config.borrow_fee_bps / 10000.0) / 252.0
+                self.portfolio.cash -= daily_borrow_cost
+
+        # Daily cash interest credit / debit
+        if self.config.cash_interest_bps > 0 and self.portfolio.cash > 0:
+            daily_interest = self.portfolio.cash * (self.config.cash_interest_bps / 10000.0) / 252.0
+            self.portfolio.cash += daily_interest
+        elif self.config.margin_interest_bps > 0 and self.portfolio.cash < 0:
+            daily_margin_cost = abs(self.portfolio.cash) * (self.config.margin_interest_bps / 10000.0) / 252.0
+            self.portfolio.cash -= daily_margin_cost
+
         equity = self.portfolio.total_value
         self.equity_curve.append(equity)
 
@@ -485,9 +629,14 @@ class BacktestEngine:
                 w_series = pd.Series(w_dict)
                 if w_series.isna().any() or np.isinf(w_series).any():
                     raise ValueError(f"Strategy validation error: target weights at step {idx} contain NaN or Inf")
-                w_sum = w_series.sum()
-                if abs(w_sum - 1.0) > 1e-3 and abs(w_sum) > 1e-4:
-                    raise ValueError(f"Strategy validation error: target weights at step {idx} sum to {w_sum:.4f} (expected ~1.0)")
+                if self.config.portfolio_constraints.long_only:
+                    w_sum = w_series.sum()
+                    if abs(w_sum - 1.0) > 1e-3 and abs(w_sum) > 1e-4:
+                        raise ValueError(f"Strategy validation error: target weights at step {idx} sum to {w_sum:.4f} (expected ~1.0)")
+                else:
+                    gross = w_series.abs().sum()
+                    if gross > self.config.portfolio_constraints.max_gross_exposure + 1e-3:
+                        raise ValueError(f"Strategy validation error: target gross exposure at step {idx} is {gross:.4f} (exceeds max {self.config.portfolio_constraints.max_gross_exposure})")
 
     def _generate_results(self) -> dict:
         """Generate backtest results."""

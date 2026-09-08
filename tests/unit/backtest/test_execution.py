@@ -5,8 +5,8 @@ from quant.backtest.types import Order, OrderSide, OrderType
 
 
 def test_market_order_fill():
-    """Test market order fill."""
-    config = ExecutionConfig(commission_bps=2.0, spread_bps=1.0, slippage_bps=2.0)
+    """Test market order fill with legacy commission."""
+    config = ExecutionConfig(commission_bps=2.0, spread_bps=1.0, slippage_bps=2.0, use_indian_costs=False)
     sim = ExecutionSimulator(config)
 
     order = Order(
@@ -96,8 +96,8 @@ def test_sell_limit_order():
 
 
 def test_commission_calculation():
-    """Test commission calculation."""
-    config = ExecutionConfig(commission_bps=10.0, min_commission=1.0)
+    """Test legacy commission calculation."""
+    config = ExecutionConfig(commission_bps=10.0, min_commission=1.0, use_indian_costs=False)
     sim = ExecutionSimulator(config)
 
     # Small trade - should hit minimum
