@@ -229,20 +229,8 @@ class WalkForwardValidator:
             params = dict(zip(param_names, combo, strict=False))
 
             try:
-                strategy = strategy_factory(params)
-
-                # Run on combined train + validation
-                combined_data = {**train_data}
-                for k, v in val_data.items():
-                    if k in combined_data:
-                        combined_data[k] = pd.concat([combined_data[k], v])
-                    else:
-                        combined_data[k] = v
-
-                engine = BacktestEngine(self.backtest_config)
-                engine.set_strategy(strategy)
-                results = engine.run(combined_data)
-
+                # Evaluate strictly on validation data to prevent in-sample leakage
+                results = self._evaluate_params(val_data, params, strategy_factory)
                 score = self.scoring(results)
 
                 if score > best_score:

@@ -124,44 +124,34 @@ def hurst_exponent(series: pd.Series | np.ndarray) -> float:
 
 
 def half_life(series: pd.Series | np.ndarray) -> float:
-    """Calculate half-life of mean reversion using Ornstein-Uhlenbeck."""
-    # Convert to pandas Series if numpy array
+    """Calculate half-life of mean reversion using Ornstein-Uhlenbeck process.
+
+    Regresses dy_t = alpha + lambda * y_{t-1} + eps.
+    Half-life = -ln(2) / lambda if lambda < 0 else inf.
+    """
     if isinstance(series, np.ndarray):
         series = pd.Series(series)
 
     if len(series) < 10:
         return np.nan
 
-    # Use log prices for OU process
-    y = np.log(series).diff().dropna()
-    if len(y) < 10:
+    y = np.log(series) if (series > 0).all() else series.astype(float)
+
+    y_lag = y.shift(1)
+    delta_y = y - y_lag
+
+    valid = pd.DataFrame({"delta_y": delta_y, "y_lag": y_lag}).dropna()
+    if len(valid) < 10:
         return np.nan
 
-    # OU process: dy = theta * (mu - y) * dt + sigma * dW
-    # Discrete: y_t = y_{t-1} + theta * (mu - y_{t-1}) + epsilon
-    # Regression: y_t - y_{t-1} = theta * mu - theta * y_{t-1} + epsilon
+    X = np.column_stack([np.ones(len(valid)), valid["y_lag"].values])
+    beta = np.linalg.lstsq(X, valid["delta_y"].values, rcond=None)[0]
 
-    y_lag = y.shift(1).dropna()
-    y_diff = y.diff().dropna()
-
-    # Align
-    common_idx = y_lag.index.intersection(y_diff.index)
-    y_lag = y_lag.loc[common_idx]
-    y_diff = y_diff.loc[common_idx]
-
-    if len(y_lag) < 10:
-        return np.nan
-
-    # OLS regression
-    X = np.column_stack([np.ones(len(y_lag)), -y_lag.values])
-    beta = np.linalg.lstsq(X, y_diff.values, rcond=None)[0]
-
-    theta = beta[1]  # Coefficient on -y_{t-1}
-
-    if theta <= 0:
+    lam = beta[1]
+    if lam >= 0:
         return np.inf
 
-    return float(np.log(2) / theta)
+    return float(-np.log(2) / lam)
 
 
 def cointegration(

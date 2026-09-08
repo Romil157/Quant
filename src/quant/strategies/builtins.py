@@ -39,7 +39,7 @@ class BuyAndHoldStrategy(Strategy):
         if self._signaled:
             return pd.Series(dtype=float)
 
-        symbols = self.symbols or _extract_symbols(data)
+        symbols = self.symbols or extract_symbols(data)
         if not symbols:
             return pd.Series(dtype=float)
 
@@ -143,7 +143,7 @@ class PairTradingStrategy(Strategy):
 
         self.last_rebalance = current_time
 
-        symbols = _extract_symbols(data)
+        symbols = extract_symbols(data)
         if len(symbols) < 2:
             return pd.Series(dtype=float)
 
@@ -171,7 +171,7 @@ class PairTradingStrategy(Strategy):
             self.current_state = 0
 
         if self.current_state == 0:
-            return pd.Series(dtype=float)
+            return pd.Series({leg_a: 0.0, leg_b: 0.0})
 
         # Equal-dollar legs: long the underperformer, short the outperformer.
         if self.current_state > 0:
@@ -180,8 +180,7 @@ class PairTradingStrategy(Strategy):
         return pd.Series({leg_a: 0.5, leg_b: -0.5})
 
 
-def _extract_symbols(data: pd.DataFrame) -> list[str]:
-    return extract_symbols(data)
+_extract_symbols = extract_symbols
 
 
 def _close_price(data: pd.DataFrame, symbol: str) -> float | None:

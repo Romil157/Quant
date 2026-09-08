@@ -98,6 +98,7 @@ class FeaturePipeline:
     def __init__(self, config: FeatureConfig | None = None):
         self.config = config or FeatureConfig()
         self.scaler: BaseEstimator | None = None
+        self.clip_stats: dict[str, tuple[float, float]] = {}
         self._feature_names: list[str] = []
         self._fitted = False
 
@@ -250,8 +251,14 @@ class FeaturePipeline:
 
             if self.config.use_half_life:
                 for w in self.config.hl_windows:
+                    def _safe_hl(x, win=w):
+                        if len(x) != win:
+                            return np.nan
+                        val = half_life(x)
+                        return np.nan if np.isinf(val) else val
+
                     sym_features[f'{symbol}_halflife_{w}'] = close.rolling(w).apply(
-                        lambda x, win=w: half_life(x) if len(x) == win else np.nan, raw=True
+                        _safe_hl, raw=True
                     )
 
 
@@ -317,13 +324,21 @@ class FeaturePipeline:
     def _preprocess(self, features: pd.DataFrame, fit: bool = False) -> pd.DataFrame:
         """Preprocess features: clip, scale, fill."""
         # Clip outliers
+        # Outlier clipping
         if self.config.clip_outliers > 0:
-            for col in features.columns:
-                std = features[col].std()
-                mean = features[col].mean()
-                if std > 0:
-                    clip_val = self.config.clip_outliers * std
-                    features[col] = features[col].clip(mean - clip_val, mean + clip_val)
+            if fit:
+                self.clip_stats = {}
+                for col in features.columns:
+                    std = features[col].std()
+                    mean = features[col].mean()
+                    if std > 0:
+                        clip_val = self.config.clip_outliers * std
+                        self.clip_stats[col] = (mean, clip_val)
+                        features[col] = features[col].clip(mean - clip_val, mean + clip_val)
+            else:
+                for col, (mean, clip_val) in self.clip_stats.items():
+                    if col in features.columns:
+                        features[col] = features[col].clip(mean - clip_val, mean + clip_val)
 
         # Scale
         if self.config.scaler != "none":
@@ -372,6 +387,7 @@ class FeaturePipeline:
 
     def fill_missing(self, features: pd.DataFrame) -> pd.DataFrame:
         """Fill missing values."""
+        features = features.replace([np.inf, -np.inf], np.nan)
         if self.config.fill_method == "ffill":
             return features.ffill().bfill()
         elif self.config.fill_method == "bfill":

@@ -127,3 +127,21 @@ def test_ewm_std():
     assert pd.isna(ewm_std_vals.iloc[1])
     valid = ewm_std_vals.dropna()
     assert all(v > 0 for v in valid)
+
+
+def test_half_life():
+    from quant.features.statistical import half_life
+    # Create an AR(1) mean-reverting series: y_t = 0.5 * y_{t-1} + noise (half-life approx -ln(2)/ln(0.5) = 1.0)
+    np.random.seed(42)
+    n = 200
+    y = [0.0]
+    for _ in range(n):
+        y.append(0.5 * y[-1] + np.random.normal(0, 0.1))
+    hl = half_life(pd.Series(y))
+    assert 0.5 < hl < 2.5
+
+    # Random walk: should have large or infinite half life
+    rw = pd.Series(np.cumsum(np.random.normal(0, 1, 200)))
+    hl_rw = half_life(rw)
+    assert hl_rw > 5.0 or np.isinf(hl_rw)
+

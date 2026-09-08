@@ -93,24 +93,37 @@ class MLPipeline:
         Returns:
             MLPipelineResult with fitted model and metrics
         """
-        # Build features
+        # Build raw features
         self.feature_pipeline = FeaturePipeline(self.config.feature_config)
-        X, y = self.feature_pipeline.fit_transform(data)
+        raw_features = self.feature_pipeline._build_features(data)
+        raw_target = self.feature_pipeline._build_target(data)
+
+        # Align
+        common_idx = raw_features.index.intersection(raw_target.index)
+        raw_features = raw_features.loc[common_idx]
+        raw_target = raw_target.loc[common_idx]
 
         # Fill missing
-        X = self.feature_pipeline.fill_missing(X)
-        y = y.loc[X.index]
+        raw_features = self.feature_pipeline.fill_missing(raw_features)
+        raw_target = raw_target.loc[raw_features.index]
 
         # Remove any remaining NaN
-        valid = X.notna().all(axis=1) & y.notna()
-        X = X[valid]
-        y = y[valid]
+        valid = raw_features.notna().all(axis=1) & raw_target.notna()
+        raw_features = raw_features[valid]
+        raw_target = raw_target[valid]
 
+        # Split train/test strictly before fitting any preprocessing/scalers
+        test_size = int(len(raw_features) * self.config.test_size)
+        raw_train, raw_test = raw_features.iloc[:-test_size], raw_features.iloc[-test_size:]
+        y_train, y_test = raw_target.iloc[:-test_size], raw_target.iloc[-test_size:]
 
-        # Split train/test
-        test_size = int(len(X) * self.config.test_size)
-        X_train, X_test = X.iloc[:-test_size], X.iloc[-test_size:]
-        y_train, y_test = y.iloc[:-test_size], y.iloc[-test_size:]
+        # Fit preprocessing strictly on train data
+        X_train = self.feature_pipeline._preprocess(raw_train.copy(), fit=True)
+        self.feature_pipeline._feature_names = list(X_train.columns)
+        self.feature_pipeline._fitted = True
+
+        # Transform test data using train fitted statistics
+        X_test = self.feature_pipeline._preprocess(raw_test.copy(), fit=False)
 
         # Time-series CV
         cv = TimeSeriesCV(self.config.cv_config)

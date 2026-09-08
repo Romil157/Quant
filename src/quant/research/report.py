@@ -161,22 +161,22 @@ class ResearchReport:
         var_99 = float(-np.percentile(returns, 1))
         cvar_95 = float(-returns[returns <= -var_95].mean()) if (returns <= -var_95).any() else var_95
 
-        # Trading
-        num_trades = len(fills)
+        # Trading metrics
+        closed_trades = self._match_closed_trades(fills)
+        num_trades = len(closed_trades) if closed_trades else len(fills)
         win_rate = 0.0
         avg_win = 0.0
         avg_loss = 0.0
         profit_factor = 0.0
 
-        if fills:
-            # Calculate trade PnL (simplified)
-            trade_pnls = [f.quantity * f.price for f in fills]  # Placeholder
+        if closed_trades:
+            trade_pnls = [t['pnl'] for t in closed_trades]
             wins = [p for p in trade_pnls if p > 0]
             losses = [p for p in trade_pnls if p < 0]
-            win_rate = len(wins) / len(trade_pnls) if trade_pnls else 0
-            avg_win = np.mean(wins) if wins else 0
-            avg_loss = np.mean(losses) if losses else 0
-            profit_factor = abs(sum(wins) / sum(losses)) if losses else float('inf')
+            win_rate = len(wins) / len(trade_pnls) if trade_pnls else 0.0
+            avg_win = float(np.mean(wins)) if wins else 0.0
+            avg_loss = float(np.mean(losses)) if losses else 0.0
+            profit_factor = abs(sum(wins) / sum(losses)) if losses and sum(losses) != 0 else (float('inf') if wins else 0.0)
 
         return {
             'total_return': total_return,
@@ -229,6 +229,64 @@ class ResearchReport:
             'num_trades': metrics.get('num_trades', 0),
             'win_rate_pct': f"{metrics.get('win_rate', 0) * 100:.1f}%",
         }
+
+    def _match_closed_trades(self, fills: list) -> list[dict]:
+        """Match fills into closed trades using FIFO and calculate exact trade PnL."""
+        if not fills:
+            return []
+
+        closed_trades = []
+        positions: dict[str, list[dict]] = {}
+
+        for f in fills:
+            sym = f.symbol
+            qty = f.quantity
+            price = f.price
+            ts = getattr(f, 'timestamp', None)
+            comm = getattr(f, 'commission', 0.0)
+
+            if sym not in positions:
+                positions[sym] = []
+
+            inv = positions[sym]
+            remaining_qty = qty
+
+            while inv and remaining_qty != 0:
+                lot = inv[0]
+                if (lot['qty'] > 0 and remaining_qty > 0) or (lot['qty'] < 0 and remaining_qty < 0):
+                    break
+
+                matched_qty = min(abs(lot['qty']), abs(remaining_qty))
+                if lot['qty'] > 0:
+                    pnl = matched_qty * (price - lot['price']) - comm * (matched_qty / max(abs(qty), 1e-6))
+                    side = "LONG"
+                else:
+                    pnl = matched_qty * (lot['price'] - price) - comm * (matched_qty / max(abs(qty), 1e-6))
+                    side = "SHORT"
+
+                closed_trades.append({
+                    'symbol': sym,
+                    'side': side,
+                    'quantity': matched_qty,
+                    'entry_price': lot['price'],
+                    'exit_price': price,
+                    'entry_time': lot['timestamp'],
+                    'exit_time': ts,
+                    'pnl': float(pnl),
+                    'pnl_pct': float(pnl / (matched_qty * lot['price'])) if lot['price'] > 0 else 0.0,
+                })
+
+                if abs(lot['qty']) <= abs(remaining_qty):
+                    remaining_qty = remaining_qty + lot['qty'] if remaining_qty < 0 else remaining_qty - abs(lot['qty'])
+                    inv.pop(0)
+                else:
+                    lot['qty'] = lot['qty'] + remaining_qty if lot['qty'] < 0 else lot['qty'] - abs(remaining_qty)
+                    remaining_qty = 0
+
+            if remaining_qty != 0:
+                inv.append({'qty': remaining_qty, 'price': price, 'timestamp': ts})
+
+        return closed_trades
 
     def _create_trade_summary(self, fills: list) -> list[dict]:
         """Create trade-level summary."""

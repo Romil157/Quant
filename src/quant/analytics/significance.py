@@ -228,7 +228,7 @@ def expected_max_sharpe(n_trials: int, sr_variance: float) -> float:
 
 def calculate_dsr(
     returns: pd.Series | np.ndarray,
-    all_sharpes: list[float] | np.ndarray,
+    all_sharpes: list[float] | np.ndarray | None = None,
     n_trials: int | None = None,
     periods_per_year: int = 252,
     confidence_threshold: float = 0.95,
@@ -239,8 +239,8 @@ def calculate_dsr(
     ----------
     returns : pd.Series or np.ndarray
         Return series of the strategy being evaluated.
-    all_sharpes : list[float] or np.ndarray
-        Annualized Sharpe ratios of all N strategies tested.
+    all_sharpes : list[float] or np.ndarray, optional
+        Annualized Sharpe ratios of all N strategies tested. Defaults to [current_sr].
     n_trials : int, optional
         Number of trials N. Defaults to len(all_sharpes).
     periods_per_year : int, default 252
@@ -252,6 +252,15 @@ def calculate_dsr(
     -------
     DSRResult
     """
+    if all_sharpes is None:
+        arr = np.asarray(returns, dtype=float)
+        arr = arr[~np.isnan(arr)]
+        if len(arr) >= 2 and np.std(arr, ddof=1) > 0:
+            sr = float(np.mean(arr) / np.std(arr, ddof=1) * math.sqrt(periods_per_year))
+        else:
+            sr = 0.0
+        all_sharpes = [sr]
+
     sharpes_arr = np.asarray(all_sharpes, dtype=float)
     n_t = int(n_trials if n_trials is not None else len(sharpes_arr))
     sr_var = float(np.var(sharpes_arr, ddof=1)) if n_t > 1 and len(sharpes_arr) > 1 else 0.0

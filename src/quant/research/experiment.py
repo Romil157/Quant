@@ -410,25 +410,18 @@ class ExperimentRunner:
         if returns is None or len(returns) < 2:
             return {}
 
-        import numpy as np
+        from quant.analytics import (
+            calculate_calmar,
+            calculate_max_drawdown,
+            calculate_sharpe,
+            calculate_sortino,
+        )
 
         total_return = results.get('total_return', 0)
-        sharpe = float(returns.mean() / returns.std() * np.sqrt(252)) if returns.std() > 0 else 0
-
-        # Drawdown
-        if equity is not None and len(equity) > 0:
-            peak = equity.expanding().max()
-            dd = (equity - peak) / peak
-            max_dd = float(abs(dd.min()))
-        else:
-            max_dd = 0.0
-
-        # Sortino
-        downside = returns[returns < 0]
-        sortino = float(returns.mean() * 252 / (downside.std() * np.sqrt(252))) if len(downside) > 0 and downside.std() > 0 else 0
-
-        # Calmar
-        calmar = float(returns.mean() * 252 / max_dd) if max_dd > 0 else 0
+        sharpe = calculate_sharpe(returns)
+        max_dd = calculate_max_drawdown(equity) if equity is not None and len(equity) > 0 else 0.0
+        sortino = calculate_sortino(returns)
+        calmar = calculate_calmar(returns, max_dd)
 
         return {
             'total_return': total_return,

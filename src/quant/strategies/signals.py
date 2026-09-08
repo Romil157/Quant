@@ -420,11 +420,16 @@ class DualMomentumStrategy(BaseSignalStrategy):
         positive_mom = [(s, m) for s, m in ranked if m > 0]
 
         if not positive_mom:
-            signals = {self.risk_free_symbol: 1.0}
+            signals = dict.fromkeys(risky_symbols, 0.0)
+            if self.risk_free_symbol in symbols:
+                signals[self.risk_free_symbol] = 1.0
         else:
             selected = positive_mom[:self.n_assets]
             weight = 1.0 / len(selected)
             signals = {s: weight for s, _ in selected}
+            for s in risky_symbols:
+                if s not in signals:
+                    signals[s] = 0.0
 
         self.last_rebalance = current_time
         return pd.Series(signals, dtype=float)

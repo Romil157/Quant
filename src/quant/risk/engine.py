@@ -1,10 +1,25 @@
 """Risk engine with stress testing and portfolio analytics."""
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 
 import numpy as np
 import pandas as pd
+
+from quant.analytics import (
+    calculate_beta,
+    calculate_calmar,
+    calculate_correlation,
+    calculate_cvar,
+    calculate_drawdown,
+    calculate_sharpe,
+    calculate_sortino,
+    calculate_var,
+)
+from quant.risk.factors import StatisticalFactorRiskModel
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -57,6 +72,9 @@ class RiskMetrics:
     largest_position: float
     sector_exposures: dict[str, float]
     factor_exposures: dict[str, float]
+    systematic_risk_pct: float = 0.0
+    idiosyncratic_risk_pct: float = 0.0
+    factor_risk_contributions: dict[str, float] = field(default_factory=dict)
 
 
 class RiskEngine:
@@ -67,7 +85,7 @@ class RiskEngine:
         self.stress_scenarios = self._default_stress_scenarios()
 
     def _default_stress_scenarios(self) -> list[StressScenario]:
-        """Create default stress scenarios."""
+        """Create default stress scenarios with sector and macro shocks."""
         return [
             StressScenario("Market Crash -5%", market_shock=-0.05),
             StressScenario("Market Crash -10%", market_shock=-0.10),
@@ -79,10 +97,10 @@ class RiskEngine:
             StressScenario("Liquidity Crisis 50%", liquidity_shock=1.5),
             StressScenario("Liquidity Crisis 100%", liquidity_shock=2.0),
             StressScenario("Correlation Breakdown", correlation_shock=1.5),
-            StressScenario("1987 Crash", market_shock=-0.22, vol_shock=3.0, correlation_shock=2.0),
-            StressScenario("2008 Crisis", market_shock=-0.40, vol_shock=2.5, correlation_shock=1.8, liquidity_shock=2.0),
-            StressScenario("COVID Crash", market_shock=-0.35, vol_shock=4.0, correlation_shock=1.5),
-            StressScenario("Flash Crash", market_shock=-0.10, vol_shock=5.0, liquidity_shock=3.0),
+            StressScenario("1987 Crash", market_shock=-0.22, vol_shock=3.0, correlation_shock=2.0, sector_shocks={"Technology": -0.25, "Financials": -0.25}),
+            StressScenario("2008 Crisis", market_shock=-0.40, vol_shock=2.5, correlation_shock=1.8, liquidity_shock=2.0, sector_shocks={"Financials": -0.55, "Real Estate": -0.50, "Technology": -0.35}),
+            StressScenario("COVID Crash", market_shock=-0.35, vol_shock=4.0, correlation_shock=1.5, sector_shocks={"Energy": -0.55, "Industrials": -0.40, "Technology": -0.15}),
+            StressScenario("Flash Crash", market_shock=-0.10, vol_shock=5.0, liquidity_shock=3.0, sector_shocks={"Technology": -0.15, "Financials": -0.12}),
         ]
 
     def calculate_metrics(
@@ -93,6 +111,7 @@ class RiskEngine:
         prices: dict[str, float],
         benchmark_returns: pd.Series | None = None,
         sector_map: dict[str, str] | None = None,
+        asset_returns: pd.DataFrame | None = None,
     ) -> RiskMetrics:
         """Calculate comprehensive risk metrics."""
 
@@ -127,7 +146,6 @@ class RiskEngine:
 
         # Concentration
         position_values = {s: abs(p.market_value) for s, p in positions.items()}
-        sum(position_values.values())
         largest_pos = max(position_values.values()) / port_value if port_value > 0 and position_values else 0
         concentration = sum((v/port_value)**2 for v in position_values.values()) if port_value > 0 else 0
 
@@ -139,6 +157,31 @@ class RiskEngine:
                     sector = sector_map[symbol]
                     sector_exp[sector] = sector_exp.get(sector, 0.0) + abs(pos.market_value)
             sector_exp = {s: v/port_value for s, v in sector_exp.items()} if port_value > 0 else {}
+
+        # Factor exposures and risk decomposition
+        factor_exp: dict[str, float] = {}
+        factor_rc: dict[str, float] = {}
+        sys_pct = 0.0
+        spec_pct = 0.0
+
+        if asset_returns is not None and asset_returns.shape[1] >= 2 and port_value > 0:
+            try:
+                model = StatisticalFactorRiskModel(n_factors=3)
+                model.fit(asset_returns)
+                weights_dict = {
+                    symbol: pos.market_value / port_value
+                    for symbol, pos in positions.items()
+                    if symbol in asset_returns.columns
+                }
+                if weights_dict:
+                    w_series = pd.Series(weights_dict)
+                    decomp = model.decompose_risk(w_series)
+                    factor_exp = decomp.portfolio_factor_exposures.to_dict()
+                    factor_rc = decomp.factor_risk_contributions.to_dict()
+                    sys_pct = decomp.systematic_risk_pct
+                    spec_pct = decomp.idiosyncratic_risk_pct
+            except Exception as e:
+                logger.debug("Factor risk calculation skipped: %s", e)
 
         return RiskMetrics(
             portfolio_value=port_value,
@@ -160,55 +203,38 @@ class RiskEngine:
             concentration=concentration,
             largest_position=largest_pos,
             sector_exposures=sector_exp,
-            factor_exposures={},  # TODO: Factor model integration
+            factor_exposures=factor_exp,
+            systematic_risk_pct=sys_pct,
+            idiosyncratic_risk_pct=spec_pct,
+            factor_risk_contributions=factor_rc,
         )
 
     def _calculate_var(self, returns: pd.Series, confidence: float) -> float:
         """Calculate Value at Risk (historical)."""
-        if len(returns) == 0:
-            return 0.0
-        return float(-np.percentile(returns, (1 - confidence) * 100))
+        return calculate_var(returns, confidence)
 
     def _calculate_cvar(self, returns: pd.Series, confidence: float) -> float:
         """Calculate Conditional VaR (Expected Shortfall)."""
-        if len(returns) == 0:
-            return 0.0
-        var = self._calculate_var(returns, confidence)
-        tail = returns[returns <= -var]
-        return -tail.mean() if len(tail) > 0 else var
+        return calculate_cvar(returns, confidence)
 
     def _calculate_drawdown(self, values: pd.Series) -> tuple[float, float]:
         """Calculate max and current drawdown."""
         if len(values) == 0:
             return 0.0, 0.0
-        peak = values.expanding().max()
-        dd = (values - peak) / peak
-        max_dd = dd.min()
-        current_dd = dd.iloc[-1]
-        return abs(max_dd), abs(current_dd)
+        dd = calculate_drawdown(values)
+        return float(abs(dd.min())), float(abs(dd.iloc[-1]))
 
     def _calculate_sharpe(self, returns: pd.Series, risk_free: float = 0.0) -> float:
         """Calculate Sharpe ratio (annualized)."""
-        if len(returns) < 2 or returns.std() == 0:
-            return 0.0
-        excess = returns.mean() * 252 - risk_free
-        return float(excess / (returns.std() * np.sqrt(252)))
+        return calculate_sharpe(returns, risk_free)
 
     def _calculate_sortino(self, returns: pd.Series, risk_free: float = 0.0) -> float:
         """Calculate Sortino ratio (annualized)."""
-        if len(returns) < 2:
-            return 0.0
-        excess = returns.mean() * 252 - risk_free
-        downside = returns[returns < 0]
-        downside_std = downside.std() * np.sqrt(252) if len(downside) > 0 else 0
-        return float(excess / downside_std) if downside_std > 0 else 0.0
+        return calculate_sortino(returns, risk_free)
 
     def _calculate_calmar(self, returns: pd.Series, max_dd: float) -> float:
         """Calculate Calmar ratio."""
-        if max_dd == 0:
-            return 0.0
-        ann_return = returns.mean() * 252
-        return float(ann_return / max_dd)
+        return calculate_calmar(returns, max_dd)
 
     def _calculate_beta_correlation(
         self,
@@ -218,19 +244,7 @@ class RiskEngine:
         """Calculate beta and correlation vs benchmark."""
         if benchmark is None or len(returns) < 2 or len(benchmark) < 2:
             return 1.0, 0.0
-
-        # Align series
-        aligned = pd.concat([returns, benchmark], axis=1, join='inner').dropna()
-        if len(aligned) < 2:
-            return 1.0, 0.0
-
-        r_port = aligned.iloc[:, 0]
-        r_bench = aligned.iloc[:, 1]
-
-        corr = r_port.corr(r_bench)
-        beta = r_port.cov(r_bench) / r_bench.var() if r_bench.var() > 0 else 1.0
-
-        return beta, corr
+        return calculate_beta(returns, benchmark), calculate_correlation(returns, benchmark)
 
     def run_stress_tests(
         self,
@@ -247,7 +261,7 @@ class RiskEngine:
         results = []
         for scenario in self.stress_scenarios:
             stressed_value = self._apply_scenario(
-                base_value, base_returns, positions, prices, scenario
+                base_value, base_returns, positions, prices, scenario, sector_map=sector_map
             )
             pnl = stressed_value - base_value
             pnl_pct = pnl / base_value if base_value > 0 else 0
@@ -271,6 +285,7 @@ class RiskEngine:
         positions: dict,
         prices: dict[str, float],
         scenario: StressScenario,
+        sector_map: dict[str, str] | None = None,
     ) -> float:
         """Apply stress scenario to portfolio."""
         if base_value == 0:
@@ -288,32 +303,40 @@ class RiskEngine:
             vol_impact = 0
 
         # Liquidity shock: widen spreads
-        liquidity_impact = 0
+        liquidity_impact = 0.0
         for symbol, pos in positions.items():
             if symbol in prices:
                 notional = abs(pos.market_value)
-                # Estimate spread cost increase
                 base_spread = 0.001  # 10 bps default
                 stressed_spread = base_spread * scenario.liquidity_shock
                 liquidity_impact += notional * (stressed_spread - base_spread)
 
         # Sector shocks
-        sector_impact = 0
-        if scenario.sector_shocks:
-            # Would need sector mapping
-            pass
+        sector_impact = 0.0
+        if scenario.sector_shocks and sector_map:
+            for symbol, pos in positions.items():
+                sec = sector_map.get(symbol)
+                if sec and sec in scenario.sector_shocks:
+                    shock = scenario.sector_shocks[sec]
+                    sector_impact += pos.market_value * shock
 
         total_pnl = market_impact - vol_impact - liquidity_impact + sector_impact
         return base_value + total_pnl
 
     def check_limits(self, metrics: RiskMetrics) -> dict[str, bool]:
         """Check all risk limits."""
-        return {
+        port_val = getattr(metrics, 'portfolio_value', 0.0)
+        # Handle both dollar amounts and pre-normalized fractions
+        gross_ratio = (metrics.gross_exposure / port_val) if port_val > 0 and metrics.gross_exposure > 1.0 else metrics.gross_exposure
+        net_val = abs(metrics.net_exposure)
+        net_ratio = (net_val / port_val) if port_val > 0 and net_val > 1.0 else net_val
+
+        limits_dict = {
             'max_drawdown': metrics.max_drawdown <= self.limits.max_drawdown,
             'var_95': metrics.var_95 <= self.limits.max_var_95,
             'cvar_95': metrics.cvar_95 <= self.limits.max_cvar_95,
-            'gross_exposure': metrics.gross_exposure <= self.limits.max_gross_exposure,
-            'net_exposure': metrics.net_exposure <= self.limits.max_net_exposure,
+            'gross_exposure': gross_ratio <= self.limits.max_gross_exposure,
+            'net_exposure': net_ratio <= self.limits.max_net_exposure,
             'max_position': metrics.largest_position <= self.limits.max_position,
             'concentration': metrics.concentration <= self.limits.max_concentration,
             'leverage': metrics.leverage <= self.limits.max_leverage,
@@ -322,6 +345,14 @@ class RiskEngine:
                 for v in metrics.sector_exposures.values()
             ),
         }
+
+        if self.limits.max_factor_exposure:
+            limits_dict['factor_exposure'] = all(
+                abs(metrics.factor_exposures.get(f, 0.0)) <= limit
+                for f, limit in self.limits.max_factor_exposure.items()
+            )
+
+        return limits_dict
 
     def get_limit_breaches(self, metrics: RiskMetrics) -> list[str]:
         """Get list of breached limits."""

@@ -55,3 +55,7 @@ htmlcov/
 
 # Local opencode state
 .opencode/
+
+# Generated test reports
+reports/test/
+reports/test_integration/

@@ -16,6 +16,14 @@ from quant.ml.features import (
     create_default_pipeline,
     create_minimal_pipeline,
 )
+from quant.ml.fractional import (
+    find_optimal_d,
+    fractional_diff,
+)
+from quant.ml.labeling import (
+    apply_meta_labeling,
+    triple_barrier_labeling,
+)
 from quant.ml.models import (
     CLASSIFICATION_MODELS,
     REGRESSION_MODELS,
@@ -69,6 +77,12 @@ __all__ = [
     "FeaturePipeline",
     "create_default_pipeline",
     "create_minimal_pipeline",
+
+    # AFML Protocols
+    "triple_barrier_labeling",
+    "apply_meta_labeling",
+    "fractional_diff",
+    "find_optimal_d",
 
     # Cross-validation
     "TimeSeriesCVConfig",

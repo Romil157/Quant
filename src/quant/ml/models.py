@@ -25,7 +25,7 @@ from sklearn.linear_model import (
     Ridge,
     RidgeClassifier,
 )
-from sklearn.model_selection import GridSearchCV, KFold, RandomizedSearchCV
+from sklearn.model_selection import GridSearchCV, RandomizedSearchCV
 from sklearn.neighbors import KNeighborsClassifier, KNeighborsRegressor
 from sklearn.neural_network import MLPClassifier, MLPRegressor
 from sklearn.pipeline import Pipeline
@@ -315,24 +315,27 @@ def tune_hyperparameters(
     X: pd.DataFrame,
     y: pd.Series,
     param_grid: dict[str, Any],
-    cv: int = 3,
+    cv: int | Any = 3,
     scoring: str = "neg_mean_squared_error",
     n_iter: int = 20,
     random_state: int = 42,
     method: str = "random",
 ) -> BaseMLModel:
-    """Tune hyperparameters using cross-validation."""
+    """Tune hyperparameters using chronological time series cross-validation."""
+    from sklearn.model_selection import TimeSeriesSplit
+
     pipeline = model._get_pipeline()
     prefixed_grid = {f"model__{k}": v for k, v in param_grid.items()}
+    cv_splitter = TimeSeriesSplit(n_splits=cv) if isinstance(cv, int) else cv
 
     if method == "grid":
         search = GridSearchCV(
-            pipeline, prefixed_grid, cv=cv, scoring=scoring,
+            pipeline, prefixed_grid, cv=cv_splitter, scoring=scoring,
             n_jobs=-1, verbose=0
         )
     else:
         search = RandomizedSearchCV(
-            pipeline, prefixed_grid, cv=cv, scoring=scoring,
+            pipeline, prefixed_grid, cv=cv_splitter, scoring=scoring,
             n_iter=n_iter, n_jobs=-1, verbose=0, random_state=random_state
         )
 
@@ -372,22 +375,30 @@ def stack_models(
     meta_model: BaseMLModel,
     X: pd.DataFrame,
     y: pd.Series,
-    cv: int = 5,
+    cv: int | Any = 5,
 ) -> BaseMLModel:
-    """Stack models using cross-validated predictions as meta-features."""
+    """Stack models using chronological time-series cross-validated predictions as meta-features."""
+    from sklearn.model_selection import TimeSeriesSplit
+
     n_samples = len(X)
     meta_features = np.zeros((n_samples, len(base_models)))
-    kf = KFold(n_splits=cv, shuffle=True, random_state=42)
+    tscv = TimeSeriesSplit(n_splits=cv) if isinstance(cv, int) else cv
+    valid_mask = np.zeros(n_samples, dtype=bool)
 
     for i, model in enumerate(base_models):
         fold_preds = np.zeros(n_samples)
-        for train_idx, val_idx in kf.split(X):
+        for train_idx, val_idx in tscv.split(X):
             fold_model = clone(model._get_pipeline())
             fold_model.fit(X.iloc[train_idx], y.iloc[train_idx])
             fold_preds[val_idx] = fold_model.predict(X.iloc[val_idx])
+            if i == 0:
+                valid_mask[val_idx] = True
         meta_features[:, i] = fold_preds
 
-    meta_model.fit(pd.DataFrame(meta_features, index=X.index), y)
+    if valid_mask.any():
+        meta_model.fit(pd.DataFrame(meta_features[valid_mask], index=X.index[valid_mask]), y.iloc[valid_mask])
+    else:
+        meta_model.fit(pd.DataFrame(meta_features, index=X.index), y)
 
     for model in base_models:
         model.fit(X, y)

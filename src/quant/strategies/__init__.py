@@ -8,6 +8,12 @@ from quant.strategies.builtins import (
     PairTradingStrategy,
     create_strategy,
 )
+from quant.strategies.combinator import (
+    calculate_ic,
+    calculate_ic_summary,
+    combine_signals,
+    cross_sectional_zscore,
+)
 from quant.strategies.signals import (
     BreakoutSignalStrategy,
     DualMomentumStrategy,
@@ -29,4 +35,8 @@ __all__ = [
     "DualMomentumStrategy",
     "STRATEGY_REGISTRY",
     "create_strategy",
+    "cross_sectional_zscore",
+    "combine_signals",
+    "calculate_ic",
+    "calculate_ic_summary",
 ]

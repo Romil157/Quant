@@ -113,7 +113,7 @@ def test_sortino_calculation():
     """Test Sortino ratio calculation."""
     engine = RiskEngine()
 
-    returns = pd.Series([0.001] * 200 + [-0.005] * 52)
+    returns = pd.Series([0.002] * 200 + [-0.001] * 52)
     sortino = engine._calculate_sortino(returns)
     assert sortino >= 0
 

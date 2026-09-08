@@ -74,10 +74,11 @@ def parkinson_volatility(
     """Parkinson volatility estimator using high-low range."""
     hl = np.log(high / low)
     park = (1 / (4 * np.log(2))) * hl**2
-    park_mean = np.sqrt(park.clip(lower=0)).where(park > 0).rolling(window=window, min_periods=window).mean()
+    park_mean = park.rolling(window=window, min_periods=window).mean()
+    park_vol = np.sqrt(park_mean.clip(lower=0)).where(park_mean > 0)
     if annualize:
-        park_mean = park_mean * np.sqrt(periods_per_year)
-    return park_mean
+        park_vol = park_vol * np.sqrt(periods_per_year)
+    return park_vol
 
 
 def rogers_satchell_volatility(
