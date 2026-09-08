@@ -10,6 +10,9 @@ import typer
 
 from quant.config.loader import load_config
 
+if sys.stdout and hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
 app = typer.Typer(help="AegisQuant research platform CLI")
 
 DEFAULT_CONFIG = Path("configs/development.yaml")
