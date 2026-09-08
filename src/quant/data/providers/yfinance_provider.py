@@ -23,6 +23,14 @@ _YFINANCE_TIMEFRAMES = {
 }
 
 
+def normalize_indian_ticker(symbol: str) -> str:
+    """Normalize Indian exchange ticker for yfinance (.NS for NSE, .BO for BSE)."""
+    sym = symbol.strip().upper()
+    if sym.endswith(".NS") or sym.endswith(".BO"):
+        return sym
+    return f"{sym}.NS"
+
+
 class YFinanceProvider(MarketDataProvider):
     """Fetches OHLCV data via the ``yfinance`` library."""
 
@@ -48,11 +56,14 @@ class YFinanceProvider(MarketDataProvider):
         start: datetime,
         end: datetime,
         timeframe: str = "1d",
+        auto_adjust: bool = True,
     ) -> pd.DataFrame:
         if timeframe not in _YFINANCE_TIMEFRAMES:
             raise DataNotAvailableError(f"Unsupported yfinance timeframe: {timeframe!r}")
 
         import yfinance as yf
+
+        yf_symbol = normalize_indian_ticker(symbol)
 
         # yfinance's end is exclusive; bump it by one day so callers using an
         # inclusive end (matching !MockProvider/ParquetProvider) get the data
@@ -62,11 +73,11 @@ class YFinanceProvider(MarketDataProvider):
 
         try:
             df = yf.download(
-                symbol,
+                yf_symbol,
                 start=yf_start,
                 end=yf_end,
                 interval=timeframe,
-                auto_adjust=False,
+                auto_adjust=auto_adjust,
                 progress=False,
                 threads=False,
             )

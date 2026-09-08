@@ -1,165 +1,159 @@
 @echo off
-title Quant Research Platform
-cls
+title AegisQuant - Institutional Quantitative Finance Platform
+setlocal enabledelayedexpansion
+
+:: Ensure src is on PYTHONPATH so quant package resolves seamlessly
+if defined PYTHONPATH (
+    set "PYTHONPATH=%~dp0src;%PYTHONPATH%"
+) else (
+    set "PYTHONPATH=%~dp0src"
+)
+
+set "INTERACTIVE=1"
+if not "%~1"=="" (
+    set "INTERACTIVE=0"
+    if /i "%~1"=="api" goto API
+    if /i "%~1"=="cli" goto CLI
+    if /i "%~1"=="config" goto CLI
+    if /i "%~1"=="backtest" goto BACKTEST
+    if /i "%~1"=="benchmark" goto BENCHMARK
+    if /i "%~1"=="download" goto DOWNLOAD
+    if /i "%~1"=="test" goto TEST
+    if /i "%~1"=="tests" goto TEST
+    if /i "%~1"=="lint" goto LINT
+    if /i "%~1"=="dashboard" goto DASHBOARD
+    if /i "%~1"=="1" goto API
+    if /i "%~1"=="2" goto CLI
+    if /i "%~1"=="3" goto BACKTEST
+    if /i "%~1"=="4" goto BENCHMARK
+    if /i "%~1"=="5" goto DOWNLOAD
+    if /i "%~1"=="6" goto TEST
+    if /i "%~1"=="7" goto LINT
+    if /i "%~1"=="8" goto DASHBOARD
+    if /i "%~1"=="9" goto EXIT
+    echo Unknown command: %~1
+    echo Usage: run.bat [api^|cli^|backtest^|benchmark^|download^|test^|lint^|dashboard]
+    exit /b 1
+)
 
 :MENU
 cls
-echo ===================================================
-echo           Quant Research Platform
-echo ===================================================
+echo ==================================================================
+echo       AegisQuant - Institutional Quantitative Platform
+echo ==================================================================
 echo.
-echo Please select an option:
+echo Please select an execution workflow:
 echo.
-echo   [1] Start Production API Server (http://localhost:8000/docs)
-echo   [2] View Platform Status and CLI Config
-echo   [3] Run Backtest Simulation
-echo   [4] Download Market Data (Mock / Parquet / yfinance)
-echo   [5] Run Unit and Security Test Suite (Pytest)
-echo   [6] Run Code Linter and Type Checker (Ruff and Mypy)
-echo   [7] Launch Streamlit Dashboard (http://localhost:8501)
-echo   [8] Exit
+echo   [1] Start Production API Server (FastAPI @ http://localhost:8000)
+echo   [2] View Platform Status and System Configuration
+echo   [3] Run Event-Driven Backtest Simulation
+echo   [4] Run Cross-Strategy Benchmark Suite (PSR, DSR, Bootstrap)
+echo   [5] Ingest Market Data (Mock / Parquet / Yahoo Finance)
+echo   [6] Execute Full Automated Test Suite (314 Tests via Pytest)
+echo   [7] Run Static Linting and Type Verification (Ruff and Mypy)
+echo   [8] Launch Interactive Research Portal (Streamlit @ :8501)
+echo   [9] Exit
 echo.
-echo ===================================================
-set /p CHOICE="Enter choice [1-8]: "
+echo ==================================================================
+set "CHOICE="
+set /p CHOICE="Enter choice [1-9]: "
 
+if "%CHOICE%"=="" goto MENU
 if "%CHOICE%"=="1" goto API
 if "%CHOICE%"=="2" goto CLI
 if "%CHOICE%"=="3" goto BACKTEST
-if "%CHOICE%"=="4" goto DOWNLOAD
-if "%CHOICE%"=="5" goto TEST
-if "%CHOICE%"=="6" goto LINT
-if "%CHOICE%"=="7" goto DASHBOARD
-if "%CHOICE%"=="8" goto EXIT
+if "%CHOICE%"=="4" goto BENCHMARK
+if "%CHOICE%"=="5" goto DOWNLOAD
+if "%CHOICE%"=="6" goto TEST
+if "%CHOICE%"=="7" goto LINT
+if "%CHOICE%"=="8" goto DASHBOARD
+if "%CHOICE%"=="9" goto EXIT
 
 echo Invalid choice. Please try again.
-timeout /t 2 >nul
+ping 127.0.0.1 -n 2 >nul
 goto MENU
 
 :API
 cls
 echo Starting Production API Server...
-echo API Swagger Docs available at http://localhost:8000/docs
+echo API Documentation available at: http://localhost:8000/docs
 echo Press Ctrl+C to stop the server.
 echo.
-where uv >nul 2>&1
-if %errorlevel% equ 0 (
-    uv run python -m quant.production.api
-    goto DONE
-)
-if exist ".\.venv\Scripts\python.exe" (
-    .\.venv\Scripts\python.exe -m quant.production.api
-    goto DONE
-)
-python -m quant.production.api
+call :EXEC_PY -m quant.production.api
 goto DONE
 
 :CLI
 cls
-echo Running Quant CLI Status and Config...
+echo Retrieving Quant System Configuration and Status...
 echo.
-where uv >nul 2>&1
-if %errorlevel% equ 0 (
-    uv run python -m quant show-config
-    goto DONE
-)
-if exist ".\.venv\Scripts\python.exe" (
-    .\.venv\Scripts\python.exe -m quant show-config
-    goto DONE
-)
-python -m quant show-config
+call :EXEC_PY -m quant show-config
 goto DONE
 
 :BACKTEST
 cls
-echo Running Backtest Simulation...
+echo Executing Event-Driven Backtest Simulation...
 echo.
-where uv >nul 2>&1
-if %errorlevel% equ 0 (
-    uv run python scripts/run_backtest.py --config configs/backtest.yaml --strategy buy_and_hold
-    goto DONE
-)
-if exist ".\.venv\Scripts\python.exe" (
-    .\.venv\Scripts\python.exe scripts/run_backtest.py --config configs/backtest.yaml --strategy buy_and_hold
-    goto DONE
-)
-python scripts/run_backtest.py --config configs/backtest.yaml --strategy buy_and_hold
+call :EXEC_PY scripts/run_backtest.py --config configs/backtest.yaml --strategy buy_and_hold
+goto DONE
+
+:BENCHMARK
+cls
+echo Executing Cross-Strategy Benchmark Suite with DSR and PSR...
+echo.
+call :EXEC_PY scripts/run_benchmark.py --start 2018-01-01 --end 2024-12-31 --symbols NIFTYBEES.NS JUNIORBEES.NS BANKBEES.NS GOLDBEES.NS LIQUIDBEES.NS
 goto DONE
 
 :DOWNLOAD
 cls
-echo Downloading Sample Market Data...
+echo Ingesting Sample Market Data...
 echo.
-where uv >nul 2>&1
-if %errorlevel% equ 0 (
-    uv run python scripts/download_data.py --symbols AAPL MSFT GOOGL --start 2023-01-01 --end 2023-12-31 --provider mock
-    goto DONE
-)
-if exist ".\.venv\Scripts\python.exe" (
-    .\.venv\Scripts\python.exe scripts/download_data.py --symbols AAPL MSFT GOOGL --start 2023-01-01 --end 2023-12-31 --provider mock
-    goto DONE
-)
-python scripts/download_data.py --symbols AAPL MSFT GOOGL --start 2023-01-01 --end 2023-12-31 --provider mock
+call :EXEC_PY scripts/download_data.py --symbols RELIANCE.NS TCS.NS INFY.NS --start 2023-01-01 --end 2023-12-31 --provider mock
 goto DONE
 
 :TEST
 cls
-echo Running Unit and Security Test Suite...
+echo Executing Full Automated Test Suite (Pytest)...
 echo.
-where uv >nul 2>&1
-if %errorlevel% equ 0 (
-    uv run pytest
-    goto DONE
-)
-if exist ".\.venv\Scripts\python.exe" (
-    .\.venv\Scripts\python.exe -m pytest
-    goto DONE
-)
-python -m pytest
+call :EXEC_PY -m pytest
 goto DONE
 
 :LINT
 cls
-echo Running Ruff Linter and Mypy Type Checker...
+echo Executing Static Analysis (Ruff and Mypy)...
 echo.
-where uv >nul 2>&1
-if %errorlevel% equ 0 (
-    uv run ruff check .
-    uv run mypy src/quant
-    goto DONE
-)
-if exist ".\.venv\Scripts\python.exe" (
-    .\.venv\Scripts\ruff.exe check .
-    .\.venv\Scripts\mypy.exe src/quant
-    goto DONE
-)
-ruff check .
-mypy src/quant
+call :EXEC_PY -m ruff check .
+call :EXEC_PY -m mypy src/quant
 goto DONE
 
 :DASHBOARD
 cls
-echo Launching Streamlit Dashboard at http://localhost:8501 ...
+echo Launching Interactive Streamlit Research Portal at http://localhost:8501 ...
 echo Press Ctrl+C to stop.
 echo.
-where uv >nul 2>&1
-if %errorlevel% equ 0 (
-    uv run streamlit run dashboard/app.py
-    goto DONE
-)
-if exist ".\.venv\Scripts\streamlit.exe" (
-    .\.venv\Scripts\streamlit.exe run dashboard/app.py
-    goto DONE
-)
-streamlit run dashboard/app.py
+call :EXEC_PY -m streamlit run dashboard/app.py
 goto DONE
 
 :DONE
+if "%INTERACTIVE%"=="0" exit /b 0
 echo.
-echo ===================================================
-echo Press any key to return to menu...
+echo ==================================================================
+echo Execution completed. Press any key to return to menu...
 pause >nul
 goto MENU
 
 :EXIT
-echo Exiting...
+echo Exiting AegisQuant platform launcher.
 exit /b 0
+
+:EXEC_PY
+where uv >nul 2>&1
+if %errorlevel% equ 0 (
+    uv run python %*
+    exit /b %errorlevel%
+)
+if exist "%~dp0.venv\Scripts\python.exe" (
+    "%~dp0.venv\Scripts\python.exe" %*
+    exit /b %errorlevel%
+)
+python %*
+exit /b %errorlevel%

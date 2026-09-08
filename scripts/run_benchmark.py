@@ -73,7 +73,7 @@ def main() -> None:
         cfg = yaml.safe_load(f)
 
     research_cfg = cfg.get("research", {})
-    symbols = args.symbols or research_cfg.get("universe", ["SPY", "QQQ", "IWM"])
+    symbols = args.symbols or research_cfg.get("universe", ["NIFTYBEES.NS", "JUNIORBEES.NS", "BANKBEES.NS", "GOLDBEES.NS", "LIQUIDBEES.NS"])
     start = args.start or research_cfg.get("start_date", "2018-01-01")
     end = args.end or research_cfg.get("end_date", "2024-12-31")
     provider = args.provider or cfg.get("provider", "mock")
@@ -163,7 +163,7 @@ def main() -> None:
     print("\n" + "=" * 130)
     print("CROSS-STRATEGY BENCHMARK & STATISTICAL SIGNIFICANCE REPORT")
     print("=" * 130)
-    print(f"Date range: {start} -> {end} | Provider: {provider} | Initial Capital: ${capital:,.0f} | Seed: {args.seed}")
+    print(f"Date range: {start} -> {end} | Provider: {provider} | Initial Capital: ₹{capital:,.0f} | Seed: {args.seed}")
     print(f"Multiple Testing Correction: Deflated Sharpe Ratio (DSR) over N={len(STRATEGY_REGISTRY)} strategies")
     print(f"Bootstrap Resampling: Circular Block Bootstrap (L=20 days, B={args.bootstraps} resamples, 95% CI)")
     print("-" * 130)
@@ -260,7 +260,7 @@ def main() -> None:
             </div>
             <div class="summary-card">
                 <strong>Initial Capital</strong>
-                <span>${capital:,.0f}</span>
+                <span>₹{capital:,.0f}</span>
             </div>
             <div class="summary-card">
                 <strong>Multiple Testing Correction</strong>

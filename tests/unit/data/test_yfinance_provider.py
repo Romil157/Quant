@@ -91,3 +91,27 @@ def test_yfin_provider_available_timeframes():
     tfs = provider.get_available_timeframes()
     for expected in ("1d", "1h", "1m", "1wk", "1mo"):
         assert expected in tfs
+
+
+def test_yfin_provider_indian_ticker_normalization(monkeypatch):
+    """Verify that tickers without exchange suffixes default to .NS, and .BO is preserved."""
+    from quant.data.providers.yfinance_provider import normalize_indian_ticker
+
+    assert normalize_indian_ticker("RELIANCE") == "RELIANCE.NS"
+    assert normalize_indian_ticker("reliance.ns") == "RELIANCE.NS"
+    assert normalize_indian_ticker("INFY.BO") == "INFY.BO"
+    assert normalize_indian_ticker("NIFTYBEES") == "NIFTYBEES.NS"
+
+    downloaded_symbol = None
+
+    def fake_download(symbol, *a, **k):
+        nonlocal downloaded_symbol
+        downloaded_symbol = symbol
+        df = _fake_ohlcv_frame("RELIANCE.NS")
+        df.index.name = "Date"
+        return df
+
+    monkeypatch.setattr(yfinance, "download", fake_download)
+    provider = YFinanceProvider()
+    provider.get_historical_data("RELIANCE", datetime(2023, 1, 1), datetime(2023, 1, 9))
+    assert downloaded_symbol == "RELIANCE.NS"

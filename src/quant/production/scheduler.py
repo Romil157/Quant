@@ -206,7 +206,7 @@ async def daily_data_update():
     logger = get_logger("jobs.data_update")
 
     # Get symbols from config or use defaults
-    symbols = getattr(config, "daily_update_symbols", ["SPY", "QQQ", "IWM"])
+    symbols = getattr(config, "daily_update_symbols", ["NIFTYBEES.NS", "BANKBEES.NS", "JUNIORBEES.NS"])
 
     # Download yesterday's data
     end_date = datetime.now().date()
@@ -233,7 +233,7 @@ async def weekly_model_retrain():
     config = get_config()
     logger = get_logger("jobs.model_retrain")
 
-    symbols = getattr(config, "ml_symbols", ["SPY", "QQQ", "IWM"])
+    symbols = getattr(config, "ml_symbols", ["NIFTYBEES.NS", "BANKBEES.NS", "JUNIORBEES.NS"])
     end_date = datetime.now().date()
     start_date = end_date - timedelta(days=365)
 
@@ -265,7 +265,7 @@ async def daily_backtest():
     config = get_config()
     logger = get_logger("jobs.backtest")
 
-    symbols = getattr(config, "backtest_symbols", ["SPY", "QQQ"])
+    symbols = getattr(config, "backtest_symbols", ["NIFTYBEES.NS", "BANKBEES.NS"])
     strategies = getattr(config, "backtest_strategies", ["momentum", "mean_reversion"])
 
     end_date = datetime.now().date()

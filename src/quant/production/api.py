@@ -11,6 +11,8 @@ from pathlib import Path
 from threading import Lock
 from typing import Any
 
+import numpy as np
+import pandas as pd
 from fastapi import (
     BackgroundTasks,
     Depends,
@@ -24,10 +26,29 @@ from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from quant.analytics import (
+    calculate_cvar,
+    calculate_dsr,
+    calculate_max_drawdown,
+    calculate_psr,
+    calculate_sharpe,
+    calculate_sortino,
+    calculate_var,
+)
 from quant.backtest.engine import BacktestConfig, BacktestEngine
 from quant.data import download_data, validate_data
-from quant.ml import compare_models, run_ml_experiment
-from quant.portfolio.construction import PortfolioConstraints
+from quant.ml import compare_models, run_ml_experiment, triple_barrier_labeling
+from quant.portfolio.construction import (
+    PortfolioConstraints,
+    equal_weight,
+    hierarchical_risk_parity,
+    maximum_diversification,
+    maximum_sharpe,
+    mean_cvar_portfolio,
+    mean_variance,
+    minimum_variance,
+    risk_parity,
+)
 from quant.production.config import ProductionConfig, get_config
 from quant.production.monitoring import (
     configure_logging,
@@ -36,6 +57,7 @@ from quant.production.monitoring import (
     get_metrics_collector,
     log_context,
 )
+from quant.risk import RiskEngine, StatisticalFactorRiskModel
 from quant.strategies import STRATEGY_REGISTRY, create_strategy
 
 # Input bounds constants
@@ -78,6 +100,8 @@ class BacktestRequest(BaseModel):
     start_date: str
     end_date: str
     initial_capital: float = 100000
+    currency: str = "INR"
+    trade_type: str = "equity_delivery"
     parameters: dict[str, Any] = Field(default_factory=dict)
     provider: str = "mock"
 
@@ -119,6 +143,74 @@ class HealthResponse(BaseModel):
     timestamp: str
     uptime_seconds: float
     checks: dict[str, Any]
+
+
+class PortfolioOptimizeRequest(BaseModel):
+    returns: dict[str, list[float]]
+    method: str = "hierarchical_risk_parity"
+    max_position: float = 1.0
+    target_return: float | None = None
+    risk_aversion: float = 1.0
+    long_only: bool = True
+
+
+class PortfolioOptimizeResponse(BaseModel):
+    weights: dict[str, float]
+    expected_annual_return: float
+    annual_volatility: float
+    sharpe_ratio: float
+    status: str
+
+
+class FactorRiskRequest(BaseModel):
+    returns: dict[str, list[float]]
+    weights: dict[str, float] | None = None
+    n_factors: int = 3
+
+
+class FactorRiskResponse(BaseModel):
+    factor_names: list[str]
+    portfolio_factor_exposures: dict[str, float]
+    systematic_risk_pct: float
+    idiosyncratic_risk_pct: float
+    factor_risk_contributions: dict[str, float]
+    total_volatility: float
+
+
+class StressTestRequest(BaseModel):
+    portfolio_value: float
+    positions: dict[str, float]
+    sector_map: dict[str, str] | None = None
+
+
+class StressScenarioResponse(BaseModel):
+    scenario: str
+    base_value: float
+    stressed_value: float
+    pnl: float
+    pnl_pct: float
+
+
+class TripleBarrierRequest(BaseModel):
+    prices: list[float]
+    timestamps: list[str] | None = None
+    pt: float = 2.0
+    sl: float = 2.0
+    holding_period: int = 20
+
+
+class BarrierTouchRecord(BaseModel):
+    event_time: str
+    touch_time: str
+    touch_return: float
+    label: int
+
+
+class TripleBarrierResponse(BaseModel):
+    touches: list[BarrierTouchRecord]
+    positive_touches: int
+    negative_touches: int
+    vertical_touches: int
 
 
 # Global state
@@ -487,6 +579,9 @@ def create_app(config: ProductionConfig | None = None) -> FastAPI:
             engine.set_strategy(strategy)
             results = engine.run(data)
 
+            equity_curve = results.get("equity_curve")
+            returns = results.get("returns")
+
             results_payload = {
                 "final_equity": float(results.get("final_equity", request.initial_capital)),
                 "total_return": float(results.get("total_return", 0.0)),
@@ -494,6 +589,26 @@ def create_app(config: ProductionConfig | None = None) -> FastAPI:
                 "num_orders": len(results.get("orders", [])),
                 "num_fills": len(results.get("fills", [])),
             }
+
+            if returns is not None and len(returns) > 1:
+                sharpe = calculate_sharpe(returns)
+                sortino = calculate_sortino(returns)
+                ann_vol = float(returns.std() * (252 ** 0.5))
+                max_dd = calculate_max_drawdown(equity_curve) if equity_curve is not None else 0.0
+                psr_res = calculate_psr(returns, benchmark_sr=0.0)
+                dsr_res = calculate_dsr(returns, n_trials=len(STRATEGY_REGISTRY))
+
+                results_payload.update({
+                    "sharpe_ratio": float(sharpe),
+                    "sortino_ratio": float(sortino),
+                    "annual_volatility": float(ann_vol),
+                    "max_drawdown": float(max_dd),
+                    "var_95": float(calculate_var(returns, confidence=0.95)),
+                    "cvar_95": float(calculate_cvar(returns, confidence=0.95)),
+                    "psr": float(psr_res.psr),
+                    "dsr": float(dsr_res.dsr),
+                    "expected_max_sharpe": float(dsr_res.expected_max_sharpe),
+                })
 
             duration = time.time() - start_time
             metrics.record_backtest(request.strategy, "success", duration)
@@ -677,6 +792,216 @@ def create_app(config: ProductionConfig | None = None) -> FastAPI:
         """Get current configuration (sanitized)."""
         config = _app_state.get("config") or get_config()
         return config.to_dict()
+
+    # Institutional Portfolio Optimization Endpoint
+    @app.post(
+        "/api/v1/portfolio/optimize",
+        response_model=PortfolioOptimizeResponse,
+        dependencies=[Depends(verify_api_key)],
+    )
+    async def optimize_portfolio_endpoint(request: PortfolioOptimizeRequest):
+        """Institutional portfolio optimization endpoint."""
+        logger = _app_state.get("logger") or get_logger("api")
+        try:
+            if not request.returns:
+                raise HTTPException(status_code=422, detail="Returns matrix cannot be empty")
+            returns_df = pd.DataFrame(request.returns)
+            if returns_df.empty or returns_df.shape[1] < 1:
+                raise HTTPException(status_code=422, detail="Valid asset returns required")
+
+            constraints = PortfolioConstraints(
+                max_position=request.max_position,
+                long_only=request.long_only,
+                target_return=request.target_return,
+                risk_aversion=request.risk_aversion,
+            )
+            cov_df = returns_df.cov()
+            exp_ret = returns_df.mean() * 252
+
+            method_str = request.method.lower()
+            if method_str in ("hierarchical_risk_parity", "hrp"):
+                weights = hierarchical_risk_parity(cov_df, constraints)
+            elif method_str in ("minimum_variance", "min_var"):
+                weights = minimum_variance(cov_df, constraints)
+            elif method_str in ("risk_parity", "rp"):
+                weights = risk_parity(cov_df, constraints)
+            elif method_str in ("maximum_sharpe", "max_sharpe"):
+                weights = maximum_sharpe(exp_ret, cov_df, constraints=constraints)
+            elif method_str in ("mean_variance", "mvo"):
+                weights = mean_variance(exp_ret, cov_df, risk_aversion=request.risk_aversion, constraints=constraints)
+            elif method_str in ("mean_cvar", "cvar"):
+                weights = mean_cvar_portfolio(returns_df, constraints=constraints)
+            elif method_str in ("maximum_diversification", "mdp"):
+                weights = maximum_diversification(cov_df, constraints)
+            else:
+                weights = equal_weight(pd.Series(1.0, index=returns_df.columns), constraints)
+
+            w_vec = weights.to_numpy()
+            cov_mat = cov_df.to_numpy()
+            port_ret = float(w_vec @ exp_ret.to_numpy())
+            port_vol = float(np.sqrt(max(1e-12, float(w_vec @ cov_mat @ w_vec))) * np.sqrt(252))
+            sr = float(port_ret / port_vol) if port_vol > 0 else 0.0
+
+            return PortfolioOptimizeResponse(
+                weights=weights.to_dict(),
+                expected_annual_return=port_ret,
+                annual_volatility=port_vol,
+                sharpe_ratio=sr,
+                status="success",
+            )
+        except HTTPException:
+            raise
+        except Exception as e:
+            logger.exception("portfolio_optimization_failed", error=str(e))
+            raise HTTPException(status_code=500, detail="Internal server error during optimization") from e
+
+    # Institutional Factor Risk Decomposition Endpoint
+    @app.post(
+        "/api/v1/risk/factors",
+        response_model=FactorRiskResponse,
+        dependencies=[Depends(verify_api_key)],
+    )
+    async def factor_risk_endpoint(request: FactorRiskRequest):
+        """Statistical PCA factor risk decomposition endpoint."""
+        logger = _app_state.get("logger") or get_logger("api")
+        try:
+            if not request.returns:
+                raise HTTPException(status_code=422, detail="Returns matrix cannot be empty")
+            returns_df = pd.DataFrame(request.returns)
+            if returns_df.empty or returns_df.shape[1] < 2:
+                raise HTTPException(status_code=422, detail="Multi-asset returns (>= 2 assets) required")
+
+            if request.weights:
+                weights = pd.Series(request.weights)
+            else:
+                n = returns_df.shape[1]
+                weights = pd.Series(1.0 / n, index=returns_df.columns)
+
+            model = StatisticalFactorRiskModel(n_factors=request.n_factors)
+            model.fit(returns_df)
+            res = model.decompose_risk(weights)
+
+            return FactorRiskResponse(
+                factor_names=model.factor_names,
+                portfolio_factor_exposures=res.portfolio_factor_exposures.to_dict(),
+                systematic_risk_pct=res.systematic_risk_pct,
+                idiosyncratic_risk_pct=res.idiosyncratic_risk_pct,
+                factor_risk_contributions=res.factor_risk_contributions.to_dict(),
+                total_volatility=float(np.sqrt(res.total_variance) * np.sqrt(252)),
+            )
+        except HTTPException:
+            raise
+        except Exception as e:
+            logger.exception("factor_risk_failed", error=str(e))
+            raise HTTPException(status_code=500, detail="Internal server error during factor analysis") from e
+
+    # Institutional Stress Testing Endpoint
+    @app.post(
+        "/api/v1/risk/stress",
+        response_model=list[StressScenarioResponse],
+        dependencies=[Depends(verify_api_key)],
+    )
+    async def risk_stress_endpoint(request: StressTestRequest):
+        """Multi-scenario stress testing endpoint."""
+        logger = _app_state.get("logger") or get_logger("api")
+        try:
+            from dataclasses import dataclass
+
+            @dataclass
+            class _ApiMockPos:
+                symbol: str
+                market_value: float
+
+            positions = {
+                s: _ApiMockPos(symbol=s, market_value=v)
+                for s, v in request.positions.items()
+            }
+            prices = dict.fromkeys(request.positions, 1.0)
+            port_values = pd.Series([request.portfolio_value])
+            returns = pd.Series([0.001, -0.002, 0.001])
+
+            engine = RiskEngine()
+            df = engine.run_stress_tests(
+                portfolio_values=port_values,
+                returns=returns,
+                positions=positions,
+                prices=prices,
+                sector_map=request.sector_map,
+            )
+
+            results: list[StressScenarioResponse] = []
+            for _, row in df.iterrows():
+                results.append(StressScenarioResponse(
+                    scenario=str(row["scenario"]),
+                    base_value=float(row["base_value"]),
+                    stressed_value=float(row["stressed_value"]),
+                    pnl=float(row["pnl"]),
+                    pnl_pct=float(row["pnl_pct"]),
+                ))
+            return results
+        except HTTPException:
+            raise
+        except Exception as e:
+            logger.exception("stress_test_failed", error=str(e))
+            raise HTTPException(status_code=500, detail="Internal server error during stress testing") from e
+
+    # Institutional Triple-Barrier Labeling Endpoint
+    @app.post(
+        "/api/v1/ml/labeling/triple-barrier",
+        response_model=TripleBarrierResponse,
+        dependencies=[Depends(verify_api_key)],
+    )
+    async def triple_barrier_endpoint(request: TripleBarrierRequest):
+        """Triple-barrier labeling endpoint."""
+        logger = _app_state.get("logger") or get_logger("api")
+        try:
+            if len(request.prices) < 5:
+                raise HTTPException(status_code=422, detail="At least 5 price observations required")
+
+            if request.timestamps and len(request.timestamps) == len(request.prices):
+                idx = pd.to_datetime(request.timestamps)
+            else:
+                idx = pd.date_range("2026-01-01", periods=len(request.prices), freq="D")
+
+            price_series = pd.Series(request.prices, index=idx)
+            df = triple_barrier_labeling(
+                prices=price_series,
+                pt_sl=(request.pt, request.sl),
+                holding_period=request.holding_period,
+            )
+
+            touches: list[BarrierTouchRecord] = []
+            pos_count = 0
+            neg_count = 0
+            vert_count = 0
+
+            for ev_time, row in df.iterrows():
+                lbl = int(row["label"])
+                if lbl == 1:
+                    pos_count += 1
+                elif lbl == -1:
+                    neg_count += 1
+                else:
+                    vert_count += 1
+
+                touches.append(BarrierTouchRecord(
+                    event_time=str(ev_time),
+                    touch_time=str(row["touch_time"]),
+                    touch_return=float(row["touch_return"]),
+                    label=lbl,
+                ))
+
+            return TripleBarrierResponse(
+                touches=touches,
+                positive_touches=pos_count,
+                negative_touches=neg_count,
+                vertical_touches=vert_count,
+            )
+        except HTTPException:
+            raise
+        except Exception as e:
+            logger.exception("triple_barrier_failed", error=str(e))
+            raise HTTPException(status_code=500, detail="Internal server error during labeling") from e
 
     return app
 

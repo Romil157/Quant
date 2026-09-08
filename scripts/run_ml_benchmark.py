@@ -22,7 +22,7 @@ def main() -> None:
     parser.add_argument("--start", default="2020-01-01", help="Start date (YYYY-MM-DD)")
     parser.add_argument("--end", default="2023-12-31", help="End date (YYYY-MM-DD)")
     parser.add_argument("--capital", type=float, default=100_000, help="Initial capital")
-    parser.add_argument("--symbols", nargs="+", default=["SPY", "QQQ", "IWM"], help="Symbol universe")
+    parser.add_argument("--symbols", nargs="+", default=["NIFTYBEES.NS", "BANKBEES.NS", "JUNIORBEES.NS"], help="Symbol universe")
     parser.add_argument("--provider", default="mock", help="Data provider (mock/parquet/yfinance)")
     parser.add_argument("--output", default="reports/ml_benchmark", help="Output directory")
     args = parser.parse_args()

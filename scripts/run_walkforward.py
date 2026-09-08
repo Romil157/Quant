@@ -139,7 +139,7 @@ def main() -> None:
 
     capital = args.capital if args.capital is not None else float(bt_cfg.get("initial_capital", 100_000))
 
-    symbols = args.symbols or cfg.get("symbols") or research_cfg.get("universe", ["SPY", "QQQ", "IWM"])
+    symbols = args.symbols or cfg.get("symbols") or research_cfg.get("universe", ["NIFTYBEES.NS", "JUNIORBEES.NS", "BANKBEES.NS"])
     provider = args.provider or cfg.get("provider", "mock")
 
     strategy_params = _parse_strategy_kwargs(args, strategy_cfg)

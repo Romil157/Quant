@@ -28,13 +28,13 @@ class PaperConfig:
     broker: str = "simulated"  # "simulated", "alpaca"
     account_id: str = "paper_account_001"
     initial_capital: float = 100_000
-    base_currency: str = "USD"
-    market_open: str = "09:30"
-    market_close: str = "16:00"
-    timezone: str = "America/New_York"
+    base_currency: str = "INR"
+    market_open: str = "09:15"
+    market_close: str = "15:30"
+    timezone: str = "Asia/Kolkata"
     execution: ExecutionConfig = field(default_factory=ExecutionConfig)
     data_provider: str = "mock"
-    symbols: list[str] = field(default_factory=lambda: ["SPY", "QQQ", "IWM"])
+    symbols: list[str] = field(default_factory=lambda: ["NIFTYBEES.NS", "BANKBEES.NS", "JUNIORBEES.NS"])
     timeframe: str = "1m"
     max_position_pct: float = 0.10
     max_gross_exposure: float = 1.0
@@ -76,13 +76,13 @@ class PaperConfig:
             broker=data.get("broker", "simulated"),
             account_id=data.get("account_id", "paper_account_001"),
             initial_capital=data.get("initial_capital", 100_000),
-            base_currency=data.get("base_currency", "USD"),
-            market_open=data.get("market_open", "09:30"),
-            market_close=data.get("market_close", "16:00"),
-            timezone=data.get("timezone", "America/New_York"),
+            base_currency=data.get("base_currency", "INR"),
+            market_open=data.get("market_open", "09:15"),
+            market_close=data.get("market_close", "15:30"),
+            timezone=data.get("timezone", "Asia/Kolkata"),
             execution=execution,
             data_provider=data_sec.get("provider", data.get("data_provider", "mock")),
-            symbols=data_sec.get("symbols", data.get("symbols", ["SPY", "QQQ", "IWM"])),
+            symbols=data_sec.get("symbols", data.get("symbols", ["NIFTYBEES.NS", "BANKBEES.NS", "JUNIORBEES.NS"])),
             timeframe=data_sec.get("timeframe", data.get("timeframe", "1m")),
             max_position_pct=risk.get("max_position_pct", data.get("max_position_pct", 0.10)),
             max_gross_exposure=risk.get("max_gross_exposure", data.get("max_gross_exposure", 1.0)),
@@ -567,30 +567,49 @@ class PaperEngine(BacktestEngine):
             self._submit_order(order)
 
     def _check_pre_trade_risk(self, symbol: str, quantity: float, price: float, side: OrderSide) -> bool:
-        """Pre-trade risk checks."""
-        target_value = abs(quantity) * price
+        """Pre-trade risk checks with risk-reduction allowance."""
         current_equity = self.portfolio.total_value
+        if current_equity <= 0:
+            return False
+
+        current_pos = self.portfolio.get_position(symbol)
+        current_qty = current_pos.quantity if current_pos else 0.0
+        delta_qty = quantity if side == OrderSide.BUY else -quantity
+        new_qty = current_qty + delta_qty
+        new_value = new_qty * price
 
         # Position size limit
-        if self.paper_config.max_position_pct > 0:
-            current_pos = self.portfolio.get_position(symbol)
-            current_value = current_pos.market_value if current_pos else 0
-            new_value = current_value + (target_value if side == OrderSide.BUY else -target_value)
-            if abs(new_value) > self.paper_config.max_position_pct * self.portfolio.total_value:
-                self.logger.warning("position_limit_exceeded", symbol=symbol,
-                                  target_pct=abs(new_value)/current_equity)
-                return False
+        if (
+            self.paper_config.max_position_pct > 0
+            and abs(new_value) > self.paper_config.max_position_pct * current_equity
+            and abs(new_qty) >= abs(current_qty)
+        ):
+            self.logger.warning(
+                "position_limit_exceeded",
+                symbol=symbol,
+                target_pct=abs(new_value) / current_equity,
+            )
+            return False
 
-        # Gross exposure
-        gross_after = self.portfolio.gross_exposure + target_value
-        if gross_after > self.paper_config.max_gross_exposure * self.portfolio.total_value:
+        # Gross exposure: calculate actual post-trade gross
+        current_gross = self.portfolio.gross_exposure
+        old_pos_val = abs(current_qty) * price
+        new_pos_val = abs(new_qty) * price
+        gross_after = current_gross - old_pos_val + new_pos_val
+
+        if (
+            gross_after > self.paper_config.max_gross_exposure * current_equity
+            and gross_after >= current_gross
+        ):
             self.logger.warning("gross_exposure_limit_exceeded")
             return False
 
         # Net exposure
-        net_change = target_value if side == OrderSide.BUY else -target_value
-        net_after = self.portfolio.net_exposure + net_change
-        if abs(net_after) > self.paper_config.max_net_exposure * self.portfolio.total_value:
+        net_after = self.portfolio.net_exposure + (delta_qty * price)
+        if (
+            abs(net_after) > self.paper_config.max_net_exposure * current_equity
+            and abs(net_after) >= abs(self.portfolio.net_exposure)
+        ):
             self.logger.warning("net_exposure_limit_exceeded")
             return False
 
