@@ -1,0 +1,59 @@
+# Git
+.git
+.gitignore
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+*.egg
+build/
+dist/
+
+# Virtual environments
+.venv/
+venv/
+env/
+.uv/
+
+# uv
+.uv/
+# Data / caches (large, runtime-generated)
+data/
+*.duckdb
+*.sqlite
+*.db
+*.parquet
+*.log
+
+# Tests / reports
+tests/
+reports/
+.coverage
+htmlcov/
+.pytest_cache/
+.mypy_cache/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+
+# Notebooks / docs artifacts
+notebooks/
+docs/screenshots/
+*.pdf
+
+# Local opencode state
+.opencode/
+
+# Environment
+.env
+.env.local

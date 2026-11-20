@@ -1,0 +1,29 @@
+services:
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: aegisquant:latest
+    container_name: aegisquant-api
+    ports:
+      - "${API_PORT:-8000}:8000"
+    environment:
+      # Fail-closed auth is enforced in production unless explicitly disabled.
+      ENVIRONMENT: ${ENVIRONMENT:-production}
+      QUANT_API_KEY: ${QUANT_API_KEY:?Set QUANT_API_KEY in your environment or .env}
+      SECRET_KEY: ${SECRET_KEY:-}
+      REQUIRE_AUTH: ${REQUIRE_AUTH:-true}
+      # Explicit trusted hosts are REQUIRED in production (no "*" wildcard).
+      ALLOWED_HOSTS: ${ALLOWED_HOSTS:-localhost,127.0.0.1}
+      API_KEY_HEADER: ${API_KEY_HEADER:-X-API-Key}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      # Explicit CORS hosts are required in production (no wildcard).
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000}
+      API_PORT: "8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/live', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+    restart: unless-stopped
