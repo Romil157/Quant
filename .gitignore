@@ -61,6 +61,8 @@ htmlcov/
 reports/test/
 reports/test_integration/
 reports/runs/
+reports/backtest/
+reports/benchmark/
 
 # PDF Manuals and Guides (User Requested No Git Push)
 *.pdf
