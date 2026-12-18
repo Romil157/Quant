@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pandas as pd
 
+from quant.data.provenance import attach_provenance
 from quant.data.providers.base import DataNotAvailableError, MarketDataProvider, SymbolNotFoundError
 
 SYMBOL_REGEX = re.compile(r"^[A-Za-z0-9_.-]+$")
@@ -122,7 +123,17 @@ class ParquetProvider(MarketDataProvider):
         if missing:
             raise DataNotAvailableError(f"Missing required columns: {missing}")
 
-        return result[required_cols].copy()
+        out = result[required_cols].copy()
+        attach_provenance(
+            out,
+            provider=f"parquet:{self._provider}",
+            symbol=symbol,
+            frequency=timeframe,
+            adjustment_mode="raw",
+            timezone="Asia/Kolkata",
+            is_synthetic=False,
+        )
+        return out
 
     def get_available_symbols(self) -> list[str]:
         asset_path = self._data_root / self._provider / self._asset_class

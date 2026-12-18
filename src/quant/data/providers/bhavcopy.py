@@ -2,23 +2,29 @@
 src/quant/data/providers/bhavcopy.py
 
 NSE Capital Market (CM) Bhavcopy daily archive provider.
-Parses official NSE Bhavcopy files containing EOD OHLCV and delivery
-volume/percentage data.
+Parses official legacy and UDiFF NSE Bhavcopy CSV files containing EOD OHLCV
+and delivery volume/percentage data.
 """
 
 from __future__ import annotations
 
+import logging
+import zlib
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pandas as pd
 
+from quant.data.provenance import attach_provenance
 from quant.data.providers.base import (
     DataNotAvailableError,
     MarketDataProvider,
     SymbolNotFoundError,
 )
+
+logger = logging.getLogger(__name__)
 
 # Standard Bhavcopy timeframe is EOD (1d)
 _BHAVCOPY_TIMEFRAMES = ["1d"]
@@ -27,21 +33,21 @@ _BHAVCOPY_TIMEFRAMES = ["1d"]
 class NSEBhavcopyProvider(MarketDataProvider):
     """
     Market data provider that ingests official National Stock Exchange of India (NSE)
-    Capital Market (CM) daily Bhavcopy files.
+    Capital Market (CM) daily Bhavcopy CSV files (both legacy and UDiFF formats).
 
-    Extracts standard OHLCV plus statutory delivery metrics:
-    - delivery_qty (shares settled by physical delivery)
-    - delivery_pct (fraction of volume settled by delivery vs squared off intraday)
+    Extracts standard OHLCV plus statutory delivery metrics when present:
+    - delivery_qty (shares settled by physical delivery; NaN if absent in archive)
+    - delivery_pct (fraction in [0, 1] settled by delivery; NaN if absent in archive)
 
     Note:
-        Intraday/tick-level market data is not published in free Bhavcopy archives.
-        Intraday feeds require commercial API vendors (Kite Connect, Global Datafeeds, TruData).
+        Synthetic fallback is disabled by default (`auto_generate_mock=False`).
+        Synthetic data is only generated when explicitly requested.
     """
 
     def __init__(
         self,
         data_root: Path | str = Path("data/bhavcopy"),
-        auto_generate_mock: bool = True,
+        auto_generate_mock: bool = False,
         **_kwargs,
     ):
         self.data_root = Path(data_root)
@@ -55,18 +61,7 @@ class NSEBhavcopyProvider(MarketDataProvider):
         end: datetime,
         timeframe: str = "1d",
     ) -> pd.DataFrame:
-        """
-        Get historical EOD data with delivery statistics for an NSE symbol.
-
-        Args:
-            symbol: Ticker symbol (e.g. 'RELIANCE.NS' or 'RELIANCE')
-            start: Start timestamp
-            end: End timestamp
-            timeframe: Must be '1d'
-
-        Returns:
-            DataFrame with open, high, low, close, volume, delivery_qty, delivery_pct
-        """
+        """Get historical EOD data with delivery statistics for an NSE symbol."""
         if timeframe not in _BHAVCOPY_TIMEFRAMES:
             raise DataNotAvailableError(
                 f"NSE Bhavcopy only supports EOD '1d' timeframe, got {timeframe!r}. "
@@ -76,15 +71,19 @@ class NSEBhavcopyProvider(MarketDataProvider):
         clean_sym = symbol.strip().upper()
         raw_sym = clean_sym[:-3] if clean_sym.endswith(".NS") else clean_sym
 
-        # Load from disk if available
         df = self._load_from_archives(raw_sym, start, end)
 
-        # If not present on disk and mock fallback is enabled, generate synthetic Bhavcopy
         if df is None or df.empty:
             if self.auto_generate_mock:
+                logger.warning(
+                    "No Bhavcopy CSV data found for %s; generating explicit synthetic fallback.",
+                    clean_sym,
+                )
                 df = self._generate_synthetic_bhavcopy(clean_sym, start, end)
             else:
-                raise SymbolNotFoundError(f"No Bhavcopy data found for {symbol} between {start} and {end}")
+                raise SymbolNotFoundError(
+                    f"No Bhavcopy data found for {symbol} between {start} and {end} in {self.data_root}"
+                )
 
         return df
 
@@ -94,86 +93,142 @@ class NSEBhavcopyProvider(MarketDataProvider):
             return []
 
         symbols: set[str] = set()
-        for csv_file in self.data_root.glob("*.csv"):
+        for csv_file in sorted(self.data_root.glob("*.csv")):
             try:
-                # Read sample symbols from CSV
-                sample_df = pd.read_csv(csv_file, nrows=100)
-                sym_col = next((c for c in ("SYMBOL", "Symbol", "TckrSymb") if c in sample_df.columns), None)
-                if sym_col:
-                    symbols.update(f"{s}.NS" for s in sample_df[sym_col].dropna().unique())
-            except Exception:
+                sample_df = pd.read_csv(csv_file, nrows=200)
+                col_map = {c.strip().upper(): c for c in sample_df.columns}
+                sym_key = next(
+                    (col_map[k] for k in ("SYMBOL", "TCKRSYMB") if k in col_map),
+                    None,
+                )
+                if sym_key:
+                    symbols.update(
+                        f"{str(s).strip().upper()}.NS"
+                        for s in sample_df[sym_key].dropna().unique()
+                    )
+            except Exception as exc:
+                logger.warning("Failed scanning Bhavcopy file %s: %s", csv_file, exc)
                 continue
         return sorted(symbols)
 
     def get_available_timeframes(self) -> list[str]:
         return list(_BHAVCOPY_TIMEFRAMES)
 
-    def _load_from_archives(self, raw_symbol: str, start: datetime, end: datetime) -> pd.DataFrame | None:
-        """Parse local Bhavcopy CSV files for the symbol in the date range."""
+    def _load_from_archives(
+        self, raw_symbol: str, start: datetime, end: datetime
+    ) -> pd.DataFrame | None:
+        """Parse local legacy and UDiFF Bhavcopy CSV files for the symbol in [start, end]."""
         if not self.data_root.exists():
             return None
 
-        records: list[dict] = []
+        records: list[dict[str, Any]] = []
         for csv_path in sorted(self.data_root.glob("*.csv")):
             try:
-                # Extract or infer trade date from filename or content
                 df = pd.read_csv(csv_path)
                 df.columns = [c.strip().upper() for c in df.columns]
 
-                # Filter series for equity ('EQ')
-                if "SERIES" in df.columns:
-                    df = df[df["SERIES"].str.strip() == "EQ"]
+                # Filter series for equity ('EQ') across legacy (SERIES) and UDiFF (SCTYSRS)
+                series_col = next((c for c in ("SERIES", "SCTYSRS") if c in df.columns), None)
+                if series_col is not None:
+                    df = df[df[series_col].astype(str).str.strip().str.upper() == "EQ"]
 
-                sym_col = "SYMBOL" if "SYMBOL" in df.columns else None
-                if not sym_col or raw_symbol not in df[sym_col].values:
+                sym_col = next((c for c in ("SYMBOL", "TCKRSYMB") if c in df.columns), None)
+                if sym_col is None:
                     continue
 
-                row = df[df[sym_col] == raw_symbol].iloc[0]
-
-                # Parse date
-                date_val = None
-                for d_col in ("DATE1", "TIMESTAMP", "TRADEDATE"):
-                    if d_col in row and pd.notna(row[d_col]):
-                        date_val = pd.to_datetime(str(row[d_col]).strip())
-                        break
-
-                if date_val is None:
+                df = df[df[sym_col].astype(str).str.strip().str.upper() == raw_symbol]
+                if df.empty:
                     continue
 
-                if not (start <= date_val <= end):
+                date_col = next(
+                    (c for c in ("DATE1", "TIMESTAMP", "TRADEDATE", "TRADDT") if c in df.columns),
+                    None,
+                )
+                if date_col is None:
                     continue
 
-                open_p = float(row.get("OPEN_PRICE", row.get("OPEN", 0.0)))
-                high_p = float(row.get("HIGH_PRICE", row.get("HIGH", 0.0)))
-                low_p = float(row.get("LOW_PRICE", row.get("LOW", 0.0)))
-                close_p = float(row.get("CLOSE_PRICE", row.get("CLOSE", 0.0)))
-                vol = float(row.get("TTL_TRD_QNTY", row.get("TOTTRDQTY", row.get("VOLUME", 0.0))))
-                deliv_qty = float(row.get("DELIV_QTY", row.get("DELIVERY_QTY", vol * 0.4)))
-                deliv_pct = float(row.get("DELIV_PER", row.get("DELIVERY_PCT", (deliv_qty / vol * 100) if vol > 0 else 0.0)))
+                for _, row in df.iterrows():
+                    raw_dt = row.get(date_col)
+                    if pd.isna(raw_dt):
+                        continue
+                    date_val = pd.to_datetime(str(raw_dt).strip())
+                    if not (start <= date_val <= end):
+                        continue
 
-                records.append({
-                    "timestamp": date_val,
-                    "open": open_p,
-                    "high": high_p,
-                    "low": low_p,
-                    "close": close_p,
-                    "volume": vol,
-                    "delivery_qty": deliv_qty,
-                    "delivery_pct": deliv_pct / 100.0 if deliv_pct > 1.0 else deliv_pct,
-                })
-            except Exception:
+                    open_p = float(self._first_present(row, ("OPEN_PRICE", "OPEN", "OPNPRIC"), 0.0))
+                    high_p = float(self._first_present(row, ("HIGH_PRICE", "HIGH", "HGHPRIC"), 0.0))
+                    low_p = float(self._first_present(row, ("LOW_PRICE", "LOW", "LWPRIC"), 0.0))
+                    close_p = float(self._first_present(row, ("CLOSE_PRICE", "CLOSE", "CLSPRIC"), 0.0))
+                    vol = float(
+                        self._first_present(
+                            row,
+                            ("TTL_TRD_QNTY", "TOTTRDQTY", "TTLTRADGVOL", "VOLUME"),
+                            0.0,
+                        )
+                    )
+
+                    deliv_qty_raw = self._first_present(row, ("DELIV_QTY", "DELIVERY_QTY"), None)
+                    deliv_qty = float(deliv_qty_raw) if deliv_qty_raw is not None else np.nan
+
+                    deliv_per_raw = self._first_present(row, ("DELIV_PER", "DELIVERY_PCT"), None)
+                    if deliv_per_raw is not None:
+                        deliv_pct = float(deliv_per_raw) / 100.0
+                    elif not np.isnan(deliv_qty) and vol > 0:
+                        deliv_pct = deliv_qty / vol
+                    else:
+                        deliv_pct = np.nan
+
+                    records.append(
+                        {
+                            "timestamp": date_val,
+                            "open": open_p,
+                            "high": high_p,
+                            "low": low_p,
+                            "close": close_p,
+                            "volume": vol,
+                            "delivery_qty": deliv_qty,
+                            "delivery_pct": deliv_pct,
+                        }
+                    )
+            except Exception as exc:
+                logger.warning("Failed parsing Bhavcopy CSV %s: %s", csv_path, exc)
                 continue
 
         if not records:
             return None
 
-        result = pd.DataFrame(records).set_index("timestamp").sort_index()
+        result = (
+            pd.DataFrame(records)
+            .drop_duplicates(subset=["timestamp"], keep="last")
+            .set_index("timestamp")
+            .sort_index()
+        )
+        attach_provenance(
+            result,
+            provider="bhavcopy",
+            symbol=f"{raw_symbol}.NS",
+            frequency="1d",
+            adjustment_mode="raw",
+            timezone="Asia/Kolkata",
+            is_synthetic=False,
+        )
         return result
 
-    def _generate_synthetic_bhavcopy(self, symbol: str, start: datetime, end: datetime) -> pd.DataFrame:
-        """Deterministic fallback generating realistic Bhavcopy data with delivery stats."""
-        # Use symbol hash for deterministic reproducibility
-        seed = abs(hash(symbol)) % (2**32)
+    @staticmethod
+    def _first_present(row: pd.Series, keys: tuple[str, ...], default: Any) -> Any:
+        for key in keys:
+            if key in row and pd.notna(row[key]):
+                val = row[key]
+                if isinstance(val, str) and val.strip() in ("", "-", "NA"):
+                    continue
+                return val
+        return default
+
+    def _generate_synthetic_bhavcopy(
+        self, symbol: str, start: datetime, end: datetime
+    ) -> pd.DataFrame:
+        """Deterministic synthetic Bhavcopy generator (only when auto_generate_mock=True)."""
+        seed = zlib.crc32(symbol.encode("utf-8")) & 0xFFFFFFFF
         rng = np.random.default_rng(seed)
 
         dates = pd.date_range(start=start, end=end, freq="B")
@@ -190,19 +245,29 @@ class NSEBhavcopyProvider(MarketDataProvider):
         opens = lows + (highs - lows) * rng.uniform(0.2, 0.8, size=n)
         volumes = rng.lognormal(mean=14.0, sigma=0.5, size=n)
 
-        # Delivery percentage typically fluctuates between 25% and 75% for NSE equities
         deliv_pct = rng.uniform(0.25, 0.75, size=n)
         deliv_qty = volumes * deliv_pct
 
-        df = pd.DataFrame({
-            "open": opens,
-            "high": highs,
-            "low": lows,
-            "close": closes,
-            "volume": volumes,
-            "delivery_qty": deliv_qty,
-            "delivery_pct": deliv_pct,
-        }, index=dates)
-
+        df = pd.DataFrame(
+            {
+                "open": opens,
+                "high": highs,
+                "low": lows,
+                "close": closes,
+                "volume": volumes,
+                "delivery_qty": deliv_qty,
+                "delivery_pct": deliv_pct,
+            },
+            index=dates,
+        )
         df.index.name = "timestamp"
+        attach_provenance(
+            df,
+            provider="bhavcopy_synthetic",
+            symbol=symbol,
+            frequency="1d",
+            adjustment_mode="raw",
+            timezone="Asia/Kolkata",
+            is_synthetic=True,
+        )
         return df

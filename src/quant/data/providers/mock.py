@@ -4,6 +4,7 @@ from datetime import datetime
 import numpy as np
 import pandas as pd
 
+from quant.data.provenance import attach_provenance
 from quant.data.providers.base import DataNotAvailableError, MarketDataProvider, SymbolNotFoundError
 
 
@@ -97,6 +98,15 @@ class MockProvider(MarketDataProvider):
         )
 
         # Ensure timezone naive for simplicity (can be localized by caller)
+        attach_provenance(
+            df,
+            provider="mock",
+            symbol=symbol,
+            frequency=timeframe,
+            adjustment_mode="raw",
+            timezone="Asia/Kolkata",
+            is_synthetic=True,
+        )
         self._cache[cache_key] = df
         return df.copy()
 
@@ -171,6 +181,15 @@ class MockProvider(MarketDataProvider):
                     "volume": volume,
                 },
                 index=pd.DatetimeIndex(dates, name="timestamp"),
+            )
+            attach_provenance(
+                df,
+                provider="mock",
+                symbol=symbol,
+                frequency="1d",
+                adjustment_mode="raw",
+                timezone="Asia/Kolkata",
+                is_synthetic=True,
             )
             result[symbol] = df
 

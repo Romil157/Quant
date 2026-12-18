@@ -17,9 +17,11 @@ from quant.data.calendar import (
     get_settlement_date,
     is_muhurat_trading_day,
 )
+from quant.data.corporate_actions import CorporateAction, CorporateActionRegistry
+from quant.data.provenance import DatasetMetadata, attach_provenance, compute_dataframe_fingerprint
 from quant.data.providers.bhavcopy import NSEBhavcopyProvider
 from quant.data.providers.factory import ProviderFactory
-from quant.data.validation import validate_ohlc_relationships
+from quant.data.validation import run_full_validation_suite
 
 __all__ = [
     "download_data",
@@ -31,6 +33,11 @@ __all__ = [
     "is_muhurat_trading_day",
     "get_settlement_date",
     "NSEBhavcopyProvider",
+    "CorporateAction",
+    "CorporateActionRegistry",
+    "DatasetMetadata",
+    "attach_provenance",
+    "compute_dataframe_fingerprint",
 ]
 
 
@@ -45,6 +52,9 @@ def download_data(
     if provider == "mock":
         # Allow the MockProvider to actually respond for the requested symbols.
         prov = ProviderFactory.create_provider(provider, symbols=symbols)
+    elif provider in ("bhavcopy", "nse_bhavcopy"):
+        root = data_root or Path("data/bhavcopy")
+        prov = ProviderFactory.create_provider(provider, data_root=root)
     else:
         root = data_root or Path("data/raw")
         prov = ProviderFactory.create_provider(provider, data_root=root)
@@ -64,18 +74,28 @@ def validate_data(
     symbol: str,
     start_date: datetime | str,
     end_date: datetime | str,
+    provider: str = "mock",
+    data_root: Path | None = None,
 ) -> dict[str, Any]:
-    """Validate data quality for a symbol."""
+    """Validate data quality for a symbol using the selected provider."""
     start = datetime.fromisoformat(start_date) if isinstance(start_date, str) else start_date
 
     end = datetime.fromisoformat(end_date) if isinstance(end_date, str) else end_date
 
-    prov = ProviderFactory.create_provider("mock", symbols=[symbol])
+    if provider == "mock":
+        prov = ProviderFactory.create_provider(provider, symbols=[symbol])
+    elif provider in ("bhavcopy", "nse_bhavcopy"):
+        prov = ProviderFactory.create_provider(provider, data_root=data_root or Path("data/bhavcopy"))
+    else:
+        prov = ProviderFactory.create_provider(provider, data_root=data_root or Path("data/raw"))
     try:
         df = prov.get_historical_data(symbol, start, end)
-        res = validate_ohlc_relationships(df)
+        res = run_full_validation_suite(df, exclude_holidays=(provider != "mock"))
         return {
             "symbol": symbol,
+            "provider": provider,
+            "is_synthetic": bool(df.attrs.get("is_synthetic", provider == "mock")),
+            "provenance": df.attrs.get("provenance", {}),
             "valid": res.is_valid,
             "issues": res.errors,
             "warnings": res.warnings,
@@ -84,6 +104,7 @@ def validate_data(
     except Exception as e:
         return {
             "symbol": symbol,
+            "provider": provider,
             "valid": False,
             "issues": [str(e)],
             "warnings": [],

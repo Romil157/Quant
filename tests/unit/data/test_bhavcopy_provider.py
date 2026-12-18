@@ -84,6 +84,33 @@ def test_bhavcopy_csv_archive_parsing(tmp_path: Path):
         )
 
 
+def test_bhavcopy_udiff_multirow_and_small_delivery_pct(tmp_path: Path):
+    """Verify UDiFF column parsing, multi-date rows, and accurate <1% DELIV_PER scaling."""
+    udiff_csv = tmp_path / "BhavCopy_NSE_CM_20240715.csv"
+    udiff_csv.write_text(
+        "TradDt,TckrSymb,SctySrs,OpnPric,HghPric,LwPric,ClsPric,TtlTradgVol,DELIV_QTY,DELIV_PER\n"
+        "2024-07-15,RELIANCE,EQ,3100.0,3150.0,3090.0,3140.0,1000000,5000,0.50\n"
+        "2024-07-16,RELIANCE,EQ,3145.0,3160.0,3120.0,3155.0,1200000,,\n",
+        encoding="utf-8",
+    )
+
+    provider = NSEBhavcopyProvider(data_root=tmp_path)
+    assert "RELIANCE.NS" in provider.get_available_symbols()
+
+    df = provider.get_historical_data(
+        "RELIANCE.NS",
+        start=datetime(2024, 7, 15),
+        end=datetime(2024, 7, 16),
+    )
+    assert len(df) == 2
+    # 0.50% DELIV_PER must scale to 0.005, not stay 0.50
+    assert df.iloc[0]["delivery_pct"] == pytest.approx(0.005)
+    assert df.iloc[0]["delivery_qty"] == pytest.approx(5000.0)
+    # Missing delivery columns must be NaN, not fabricated as 0.4 * volume
+    assert df.iloc[1]["delivery_qty"] != df.iloc[1]["delivery_qty"]  # NaN
+    assert df.attrs.get("is_synthetic") is False
+
+
 def test_bhavcopy_factory_dispatch():
     """Verify ProviderFactory dispatches 'bhavcopy' and 'nse_bhavcopy'."""
     p1 = ProviderFactory.create_provider("bhavcopy")

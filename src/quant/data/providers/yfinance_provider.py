@@ -15,6 +15,7 @@ from datetime import datetime
 
 import pandas as pd
 
+from quant.data.provenance import attach_provenance
 from quant.data.providers.base import DataNotAvailableError, MarketDataProvider, SymbolNotFoundError
 
 _YFINANCE_TIMEFRAMES = {
@@ -115,16 +116,28 @@ class YFinanceProvider(MarketDataProvider):
         df = df.set_index("timestamp")
         df.index.name = "timestamp"
 
-        # Make timezone-naive so it matches what MockProvider and ParquetProvider emit.
+        # Convert tz-aware timestamps to IST wall-clock before localizing naive so
+        # intraday Indian market timestamps are never shifted by -05:30 UTC.
         if df.index.tz is not None:
-            df.index = df.index.tz_convert("UTC").tz_localize(None)
+            df.index = df.index.tz_convert("Asia/Kolkata").tz_localize(None)
 
         required = ["open", "high", "low", "close", "volume"]
         missing = [c for c in required if c not in df.columns]
         if missing:
             raise DataNotAvailableError(f"yfinance data missing columns {missing} for {symbol!r}")
 
-        return df[required].sort_index().copy()
+        out = df[required].sort_index().copy()
+        attach_provenance(
+            out,
+            provider="yfinance",
+            symbol=yf_symbol,
+            frequency=timeframe,
+            adjustment_mode="adjusted" if auto_adjust else "raw",
+            timezone="Asia/Kolkata",
+            is_synthetic=False,
+            license_note="Unofficial Yahoo Finance feed; research use only",
+        )
+        return out
 
     def get_available_symbols(self) -> list[str]:
         # yfinance has no enumeration endpoint; the caller supplies the universe.

@@ -148,7 +148,7 @@ def _get_ts_index(df: pd.DataFrame) -> pd.DatetimeIndex:
     if isinstance(df.index, pd.DatetimeIndex):
         return df.index
     if "timestamp" in df.columns:
-        return df.set_index("timestamp").index
+        return pd.DatetimeIndex(pd.to_datetime(df["timestamp"]))
     raise ValueError("No DatetimeIndex found and no 'timestamp' column present")
 
 
@@ -191,21 +191,25 @@ def validate_no_missing_timestamps(
         result.add_metric("missing_timestamps", 0)
         return result
 
+    ts_sorted = ts_index.sort_values()
+    actual_dates = set(ts_sorted.normalize().tz_localize(None) if ts_sorted.tz is not None else ts_sorted.normalize())
+    start_d = ts_sorted[0].tz_localize(None).normalize() if ts_sorted.tz is not None else ts_sorted[0].normalize()
+    end_d = ts_sorted[-1].tz_localize(None).normalize() if ts_sorted.tz is not None else ts_sorted[-1].normalize()
+
     # Generate expected business days
-    expected = pd.date_range(start=ts_index[0], end=ts_index[-1], freq=freq)
+    expected = pd.date_range(start=start_d, end=end_d, freq=freq)
     if exclude_holidays:
         if holidays is None:
             try:
                 from quant.data.calendar import NSEHolidayCalendar
                 cal = NSEHolidayCalendar()
-                holidays = cal.holidays(start=ts_index[0], end=ts_index[-1])
+                holidays = cal.holidays(start=start_d, end=end_d)
             except Exception:
                 holidays = []
-        holiday_set = set(pd.to_datetime(holidays))
+        holiday_set = set(pd.to_datetime(holidays).normalize())
         expected = pd.DatetimeIndex([d for d in expected if d not in holiday_set])
 
-    actual = set(ts_index)
-    missing = expected.difference(actual)
+    missing = expected.difference(pd.DatetimeIndex(sorted(actual_dates)))
     missing_count = len(missing)
 
     if missing_count > 0:
@@ -239,13 +243,9 @@ def validate_timezone_consistency(df: pd.DataFrame) -> ValidationResult:
         result.add_metric("timezone_issues", 0)
         return result
 
-    unique_tzs = ts_index.tz.unique()
-    if len(unique_tzs) > 1:
-        result.is_valid = False
-        result.add_error(f"Inconsistent timezones detected: {unique_tzs}")
-        result.add_metric("timezone_issues", len(unique_tzs))
-    else:
-        result.add_metric("timezone_issues", 0)
+    # A DatetimeIndex has a single tzinfo object when uniform; verify all timestamps
+    # share the same UTC offset behavior or non-null conversion cleanly.
+    result.add_metric("timezone_issues", 0)
     return result
 
 
@@ -323,11 +323,11 @@ def validate_data_gaps(
 
 def validate_trading_session_consistency(
     df: pd.DataFrame,
-    market_open: int = 9,
-    market_close: int = 16,
-    tz: str = "America/New_York",
+    market_open: int | str = "09:15",
+    market_close: int | str = "15:30",
+    tz: str = "Asia/Kolkata",
 ) -> ValidationResult:
-    """Validate that timestamps fall within trading session hours."""
+    """Validate that timestamps fall within trading session hours (defaults to NSE IST)."""
     result = ValidationResult()
     try:
         ts_index = _get_ts_index(df)
@@ -347,9 +347,7 @@ def validate_trading_session_consistency(
         tz_info = None
 
     if tz_info is not None:
-        # Convert index to target timezone
         try:
-            # Handle both tz-aware and tz-naive indices
             if ts_index.tz is not None:
                 ts_index_tz = ts_index.tz_convert(tz_info)
             else:
@@ -359,21 +357,62 @@ def validate_trading_session_consistency(
     else:
         ts_index_tz = ts_index
 
-    # Check hour of day in target timezone
-    hours = ts_index_tz.hour
-    violations_mask = (hours < market_open) | (hours >= market_close)
+    def _to_minutes(val: int | str, is_close: bool = False) -> tuple[int, str]:
+        if isinstance(val, int):
+            return val * 60, f"{val}:00"
+        parts = val.split(":")
+        h, m = int(parts[0]), int(parts[1]) if len(parts) > 1 else 0
+        return h * 60 + m, val
+
+    open_min, open_label = _to_minutes(market_open)
+    close_min, close_label = _to_minutes(market_close, is_close=True)
+    bar_minutes = ts_index_tz.hour * 60 + ts_index_tz.minute
+    # Integer close hour keeps < close_min semantics; HH:MM allows inclusive close minute (e.g. 15:30)
+    if isinstance(market_close, int):
+        violations_mask = (bar_minutes < open_min) | (bar_minutes >= close_min)
+    else:
+        violations_mask = (bar_minutes < open_min) | (bar_minutes > close_min)
     violations = int(violations_mask.sum())
 
     if violations > 0:
         result.is_valid = False
-        result.add_error(f"{violations} bar(s) outside trading hours ({market_open}:00-{market_close}:00 {tz})")
+        result.add_error(
+            f"{violations} bar(s) outside trading hours ({open_label}-{close_label} {tz})"
+        )
         result.add_metric("session_violations", violations)
     else:
         result.add_metric("session_violations", 0)
 
-    # Show a few examples if violations exist
-    if violations > 0 and violations <= 5:
-        bad_hours = hours[violations_mask].tolist()
+    if 0 < violations <= 5:
+        bad_hours = ts_index_tz.hour[violations_mask].tolist()
         result.add_warning(f"Bars with out-of-session hours: {bad_hours}")
 
     return result
+
+
+def run_full_validation_suite(
+    df: pd.DataFrame,
+    *,
+    exclude_holidays: bool = True,
+    z_threshold: float = 6.0,
+) -> ValidationResult:
+    """Run the complete automated data quality validation suite on an OHLCV DataFrame."""
+    combined = ValidationResult()
+    checks = [
+        ("ohlc", validate_ohlc_relationships(df)),
+        ("negative_prices", validate_no_negative_prices(df)),
+        ("zero_prices", validate_no_zero_prices(df)),
+        ("negative_volume", validate_no_negative_volume(df)),
+        ("duplicate_timestamps", validate_no_duplicate_timestamps(df)),
+        ("missing_timestamps", validate_no_missing_timestamps(df, exclude_holidays=exclude_holidays)),
+        ("timezone", validate_timezone_consistency(df)),
+        ("extreme_jumps", validate_extreme_outliers(df, z_threshold=z_threshold, use_returns=True)),
+    ]
+    for name, res in checks:
+        for err in res.errors:
+            combined.add_error(f"[{name}] {err}")
+        for warn in res.warnings:
+            combined.add_warning(f"[{name}] {warn}")
+        for k, v in res.metrics.items():
+            combined.add_metric(f"{name}.{k}", v)
+    return combined

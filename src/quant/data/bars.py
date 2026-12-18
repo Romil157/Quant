@@ -8,27 +8,25 @@ import numpy as np
 import pandas as pd
 
 
+def _extract_timestamps(df: pd.DataFrame) -> np.ndarray:
+    if isinstance(df.index, pd.DatetimeIndex):
+        return np.asarray(df.index.to_numpy())
+    if "timestamp" in df.columns:
+        return np.asarray(pd.to_datetime(df["timestamp"]).to_numpy())
+    return np.arange(len(df))
+
+
 def create_volume_bars(
     df: pd.DataFrame,
     volume_threshold: float,
     price_col: str = "close",
     volume_col: str = "volume",
 ) -> pd.DataFrame:
-    """Sample OHLCV bars based on aggregated traded volume.
-
-    Args:
-        df: Input DataFrame containing price and volume series.
-        volume_threshold: Aggregate volume required to emit a new bar.
-        price_col: Column name representing trade/bar price.
-        volume_col: Column name representing traded volume.
-
-    Returns:
-        DataFrame with information-driven volume bars.
-    """
+    """Sample OHLCV bars based on aggregated traded volume."""
     if df.empty or volume_threshold <= 0:
         return pd.DataFrame(columns=["timestamp", "open", "high", "low", "close", "volume", "dollar_value", "tick_count"])
 
-    timestamps = df.index if isinstance(df.index, pd.DatetimeIndex) else df.get("timestamp", pd.Series(range(len(df))))
+    timestamps = _extract_timestamps(df)
     prices = df[price_col].to_numpy(dtype=float)
     volumes = df[volume_col].to_numpy(dtype=float)
 
@@ -101,7 +99,7 @@ def create_dollar_bars(
     if df.empty or dollar_threshold <= 0:
         return pd.DataFrame(columns=["timestamp", "open", "high", "low", "close", "volume", "dollar_value", "tick_count"])
 
-    timestamps = df.index if isinstance(df.index, pd.DatetimeIndex) else df.get("timestamp", pd.Series(range(len(df))))
+    timestamps = _extract_timestamps(df)
     prices = df[price_col].to_numpy(dtype=float)
     volumes = df[volume_col].to_numpy(dtype=float)
 
@@ -160,25 +158,21 @@ def create_tick_imbalance_bars(
     expected_imbalance_window: int = 50,
     price_col: str = "close",
     volume_col: str = "volume",
+    *,
+    use_ewma: bool = False,
+    ewma_alpha: float = 0.1,
 ) -> pd.DataFrame:
-    """Sample OHLCV bars based on accumulated signed tick imbalance (Marcos Lopez de Prado).
+    """Sample OHLCV bars based on accumulated signed tick imbalance (AFML Ch. 2).
 
     Computes tick rule signs b_t in {-1, +1} and accumulates signed flow theta_T = sum b_t.
-    Samples a bar when |theta_T| >= threshold.
-
-    Args:
-        df: Input DataFrame containing price and volume series.
-        expected_imbalance_window: Minimum absolute tick imbalance threshold to emit a bar.
-        price_col: Column name representing trade/bar price.
-        volume_col: Column name representing traded volume.
-
-    Returns:
-        DataFrame with tick imbalance bars.
+    When ``use_ewma=False`` (default), emits a bar when ``|theta_T| >= expected_imbalance_window``.
+    When ``use_ewma=True``, dynamically updates expected bar length E[T] and expected imbalance
+    E[b_t] via exponential moving averages.
     """
     if df.empty or expected_imbalance_window <= 0:
         return pd.DataFrame(columns=["timestamp", "open", "high", "low", "close", "volume", "dollar_value", "tick_count"])
 
-    timestamps = df.index if isinstance(df.index, pd.DatetimeIndex) else df.get("timestamp", pd.Series(range(len(df))))
+    timestamps = _extract_timestamps(df)
     prices = df[price_col].to_numpy(dtype=float)
     volumes = df[volume_col].to_numpy(dtype=float)
 
@@ -191,6 +185,8 @@ def create_tick_imbalance_bars(
     cur_dollar = 0.0
     cur_ticks = 0
     cum_imbalance = 0.0
+    exp_t = float(expected_imbalance_window)
+    exp_b = 0.5
 
     last_b = 1.0
 
@@ -224,7 +220,8 @@ def create_tick_imbalance_bars(
         cur_ticks += 1
         cum_imbalance += b
 
-        if abs(cum_imbalance) >= expected_imbalance_window:
+        threshold = max(1.0, exp_t * abs(exp_b)) if use_ewma else float(expected_imbalance_window)
+        if abs(cum_imbalance) >= threshold:
             bars.append({
                 "timestamp": t,
                 "open": cur_open,
@@ -235,6 +232,12 @@ def create_tick_imbalance_bars(
                 "dollar_value": cur_dollar,
                 "tick_count": cur_ticks,
             })
+            if use_ewma:
+                exp_t = (1.0 - ewma_alpha) * exp_t + ewma_alpha * float(cur_ticks)
+                bar_b_mean = cum_imbalance / max(1, cur_ticks)
+                exp_b = (1.0 - ewma_alpha) * exp_b + ewma_alpha * bar_b_mean
+                if abs(exp_b) < 0.05:
+                    exp_b = 0.05 if exp_b >= 0 else -0.05
             cur_open = None
             cur_high = -np.inf
             cur_low = np.inf
