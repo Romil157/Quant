@@ -1,7 +1,10 @@
 """Research report generation."""
 from __future__ import annotations
 
+import html
 import json
+import math
+import re
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -112,7 +115,7 @@ class ResearchReport:
             },
             'summary': self._create_summary(metrics, risk_metrics),
             'performance': metrics,
-            'risk': risk_metrics.__dict__ if hasattr(risk_metrics, '__dict__') else risk_metrics,
+            'risk': risk_metrics,
             'trades': self._create_trade_summary(fills) if self.config.include_trades else [],
             'plots': plots,
         }
@@ -445,31 +448,38 @@ class ResearchReport:
         return plots
 
     def _save_report(self, report: dict, experiment_name: str) -> Path:
-        """Save report to file."""
+        """Save report to file with strict path containment and UTF-8 encoding."""
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        safe_name = experiment_name.replace(' ', '_').replace('/', '_')
+        safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", experiment_name).strip("._") or "report"
+        out_root = self.config.output_dir.resolve()
 
-        if self.config.format == "json":
-            path = self.config.output_dir / f"{safe_name}_{timestamp}.json"
-            with open(path, 'w') as f:
-                json.dump(report, f, indent=2, default=str)
+        def _json_sanitize(val):
+            if isinstance(val, dict):
+                return {str(k): _json_sanitize(v) for k, v in val.items()}
+            if isinstance(val, (list, tuple)):
+                return [_json_sanitize(v) for v in val]
+            if isinstance(val, float) and not math.isfinite(val):
+                return None
+            return val
 
-        elif self.config.format == "html":
-            path = self.config.output_dir / f"{safe_name}_{timestamp}.html"
-            html = self._render_html(report)
-            with open(path, 'w') as f:
-                f.write(html)
-
+        if self.config.format == "html":
+            path = (out_root / f"{safe_name}_{timestamp}.html").resolve()
+            if not path.is_relative_to(out_root):
+                raise ValueError(f"Unsafe report path: {path}")
+            path.write_text(self._render_html(report), encoding="utf-8")
         elif self.config.format == "markdown":
-            path = self.config.output_dir / f"{safe_name}_{timestamp}.md"
-            md = self._render_markdown(report)
-            with open(path, 'w') as f:
-                f.write(md)
-
+            path = (out_root / f"{safe_name}_{timestamp}.md").resolve()
+            if not path.is_relative_to(out_root):
+                raise ValueError(f"Unsafe report path: {path}")
+            path.write_text(self._render_markdown(report), encoding="utf-8")
         else:
-            path = self.config.output_dir / f"{safe_name}_{timestamp}.json"
-            with open(path, 'w') as f:
-                json.dump(report, f, indent=2, default=str)
+            path = (out_root / f"{safe_name}_{timestamp}.json").resolve()
+            if not path.is_relative_to(out_root):
+                raise ValueError(f"Unsafe report path: {path}")
+            path.write_text(
+                json.dumps(_json_sanitize(report), indent=2, default=str, allow_nan=False),
+                encoding="utf-8",
+            )
 
         return path
 
@@ -513,11 +523,15 @@ class ResearchReport:
             for lbl, val, cls in perf_rows
         )
 
-        html = f"""
+        esc_title = html.escape(str(meta.get("experiment_name", "Untitled")))
+        esc_strat = html.escape(str(meta.get("strategy_name", "N/A")))
+        esc_gen = html.escape(str(meta.get("generated_at", "N/A")))
+
+        html_doc = f"""
 <!DOCTYPE html>
 <html>
 <head>
-    <title>Research Report: {meta.get('experiment_name', 'Untitled')}</title>
+    <title>Research Report: {esc_title}</title>
     <script src="https://cdn.plot.ly/plotly-latest.min.js"></script>
     <style>
         body {{ font-family: Arial, sans-serif; margin: 40px; background: #f5f5f5; }}
@@ -539,9 +553,9 @@ class ResearchReport:
 </head>
 <body>
     <div class="container">
-        <h1>Research Report: {meta.get('experiment_name', 'Untitled')}</h1>
-        <p><strong>Strategy:</strong> {meta.get('strategy_name', 'N/A')}</p>
-        <p><strong>Generated:</strong> {meta.get('generated_at', 'N/A')}</p>
+        <h1>Research Report: {esc_title}</h1>
+        <p><strong>Strategy:</strong> {esc_strat}</p>
+        <p><strong>Generated:</strong> {esc_gen}</p>
 
         <h2>Summary</h2>
         <div class="metrics">
@@ -559,24 +573,27 @@ class ResearchReport:
 
         # Add plots
         for name, plot_json in plots.items():
-            div_id = f"plot_{name}"
-            html += f"""
+            safe_plot_id = re.sub(r"[^A-Za-z0-9_-]+", "_", str(name))
+            div_id = f"plot_{safe_plot_id}"
+            safe_title = html.escape(str(name).replace("_", " ").title())
+            safe_json = str(plot_json).replace("</", "<\\/")
+            html_doc += f"""
         <div class="plot-container">
-            <h3>{name.replace('_', ' ').title()}</h3>
+            <h3>{safe_title}</h3>
             <div id="{div_id}"></div>
         </div>
         <script>
-            var plotData = {plot_json};
+            var plotData = {safe_json};
             Plotly.newPlot('{div_id}', plotData.data, plotData.layout, {{responsive: true}});
         </script>
 """
 
-        html += """
+        html_doc += """
     </div>
 </body>
 </html>
 """
-        return html
+        return html_doc
 
     def _render_markdown(self, report: dict) -> str:
         """Render report as Markdown."""

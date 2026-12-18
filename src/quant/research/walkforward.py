@@ -229,7 +229,10 @@ class WalkForwardValidator:
             params = dict(zip(param_names, combo, strict=False))
 
             try:
-                # Evaluate strictly on validation data to prevent in-sample leakage
+                # Warm up / evaluate candidate on train_data first, then score out-of-sample on val_data
+                train_metrics = self._evaluate_params(train_data, params, strategy_factory)
+                if not train_metrics:
+                    continue
                 results = self._evaluate_params(val_data, params, strategy_factory)
                 score = self.scoring(results)
 
@@ -295,14 +298,14 @@ class WalkForwardValidator:
         test_dds = [f.test_metrics.get('max_drawdown', 0) for f in folds]
 
         return {
-            'mean_return': np.mean(test_returns),
-            'std_return': np.std(test_returns),
-            'mean_sharpe': np.mean(test_sharpes),
-            'std_sharpe': np.std(test_sharpes),
-            'mean_max_dd': np.mean(test_dds),
-            'max_max_dd': np.max(test_dds),
-            'win_rate': np.mean([r > 0 for r in test_returns]),
-            'num_folds': len(folds),
+            'mean_return': float(np.mean(test_returns)),
+            'std_return': float(np.std(test_returns)),
+            'mean_sharpe': float(np.mean(test_sharpes)),
+            'std_sharpe': float(np.std(test_sharpes)),
+            'mean_max_dd': float(np.mean(test_dds)),
+            'max_max_dd': float(np.max(test_dds)),
+            'win_rate': float(np.mean([r > 0 for r in test_returns])),
+            'num_folds': int(len(folds)),
         }
 
     def _analyze_parameter_stability(self, folds: list[FoldResult]) -> dict:

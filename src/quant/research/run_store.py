@@ -14,7 +14,8 @@ import numpy as np
 import pandas as pd
 
 from quant.analytics import calculate_max_drawdown, calculate_sharpe, calculate_sortino
-from quant.research.experiment import Experiment, ExperimentTracker
+from quant.backtest.india_costs import COST_MODEL_VERSION
+from quant.research.experiment import Experiment, ExperimentTracker, _sanitize_for_json
 
 
 def _json_value(value: Any) -> Any:
@@ -77,17 +78,30 @@ def run_tracked_backtest(
     config: dict[str, Any],
     run: Callable[[], dict[str, Any]],
     artifacts_root: str | Path = "reports/runs",
+    parameters: dict[str, Any] | None = None,
+    random_seed: int = 42,
+    data_provider: str = "mock",
+    data_fingerprint: str = "",
+    initial_capital: float = 0.0,
+    benchmark: str = "",
 ) -> tuple[Experiment, dict[str, Any]]:
-    """Create a run record, execute a backtest, and persist its result artifacts."""
-    stored_config = _json_value(config)
+    """Create a run record, execute a backtest, and persist immutable result artifacts."""
+    stored_config = _json_value(_sanitize_for_json(config))
+    merged_params = _json_value({"symbols": symbols, **(parameters or {})})
     experiment = tracker.create_experiment(
         name=name,
         strategy=strategy,
         dataset=dataset,
-        parameters={"symbols": symbols},
+        parameters=merged_params,
         start_date=datetime.combine(start_date, datetime.min.time()),
         end_date=datetime.combine(end_date, datetime.min.time()),
+        random_seed=random_seed,
         config=stored_config,
+        data_provider=data_provider,
+        data_fingerprint=data_fingerprint,
+        cost_model_version=COST_MODEL_VERSION,
+        initial_capital=initial_capital or float(stored_config.get("initial_capital", 0.0) or 0.0),
+        benchmark=benchmark,
     )
 
     try:
@@ -128,8 +142,16 @@ def run_tracked_backtest(
             "strategy": strategy,
             "dataset": dataset,
             "symbols": symbols,
+            "parameters": merged_params,
             "start_date": start_date.isoformat(),
             "end_date": end_date.isoformat(),
+            "random_seed": random_seed,
+            "git_commit": experiment.git_commit,
+            "data_provider": data_provider,
+            "data_fingerprint": data_fingerprint,
+            "cost_model_version": COST_MODEL_VERSION,
+            "python_version": experiment.python_version,
+            "dependency_fingerprint": experiment.dependency_fingerprint,
             "config": stored_config,
             "metrics": metrics,
         }, indent=2, allow_nan=False), encoding="utf-8")
@@ -145,5 +167,6 @@ def run_tracked_backtest(
             experiment.experiment_id,
             status="failed",
             notes=f"{type(exc).__name__}: {exc}",
+            reproducibility_status="failed",
         )
         raise
