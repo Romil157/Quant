@@ -1,8 +1,9 @@
-"""Brokers module - execution adapters for paper and live trading."""
-from quant.brokers.alpaca import AlpacaAdapter
-from quant.brokers.base import BrokerAdapter
+"""Broker adapter interfaces (strictly simulated paper-trading backends)."""
+from quant.brokers.base import BrokerAdapter, LiveTradingProhibitedError
+from quant.brokers.simulated import SimulatedPaperBroker
 
 __all__ = [
-    "AlpacaAdapter",
     "BrokerAdapter",
+    "LiveTradingProhibitedError",
+    "SimulatedPaperBroker",
 ]

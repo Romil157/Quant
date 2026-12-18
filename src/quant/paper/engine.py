@@ -7,9 +7,11 @@ import time
 from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import date, datetime
+from datetime import time as dt_time
 from pathlib import Path
 from typing import Any, cast
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
@@ -17,6 +19,8 @@ import pandas as pd
 from quant.backtest.engine import BacktestConfig, BacktestEngine
 from quant.backtest.execution import ExecutionConfig
 from quant.backtest.types import Fill, Order, OrderSide, OrderType, Position
+from quant.brokers.base import LiveTradingProhibitedError
+from quant.data.calendar import is_nse_market_open, is_trading_day
 from quant.portfolio.construction import PortfolioConstraints
 from quant.production.monitoring import get_logger, get_metrics_collector
 
@@ -32,6 +36,8 @@ class PaperConfig:
     market_open: str = "09:15"
     market_close: str = "15:30"
     timezone: str = "Asia/Kolkata"
+    enforce_market_hours: bool = False
+    use_nse_calendar: bool = False
     execution: ExecutionConfig = field(default_factory=ExecutionConfig)
     data_provider: str = "mock"
     symbols: list[str] = field(default_factory=lambda: ["NIFTYBEES.NS", "BANKBEES.NS", "JUNIORBEES.NS"])
@@ -58,8 +64,13 @@ class PaperConfig:
                 commission_bps=exec_data.get("commission_bps", 2.0),
                 spread_bps=exec_data.get("spread_bps", 1.0),
                 slippage_bps=exec_data.get("slippage_bps", 2.0),
+                market_impact_bps=exec_data.get("market_impact_bps", 0.0),
+                min_commission=exec_data.get("min_commission", 0.0),
                 fill_probability=exec_data.get("fill_probability", 1.0),
                 partial_fill_prob=exec_data.get("partial_fill_prob", 0.0),
+                use_indian_costs=exec_data.get("use_indian_costs", True),
+                circuit_breaker_band_pct=exec_data.get("circuit_breaker_band_pct", 0.20),
+                circuit_bands=exec_data.get("circuit_bands", {}),
             )
         elif isinstance(exec_data, ExecutionConfig):
             execution = exec_data
@@ -80,6 +91,8 @@ class PaperConfig:
             market_open=data.get("market_open", "09:15"),
             market_close=data.get("market_close", "15:30"),
             timezone=data.get("timezone", "Asia/Kolkata"),
+            enforce_market_hours=data.get("enforce_market_hours", False),
+            use_nse_calendar=data.get("use_nse_calendar", False),
             execution=execution,
             data_provider=data_sec.get("provider", data.get("data_provider", "mock")),
             symbols=data_sec.get("symbols", data.get("symbols", ["NIFTYBEES.NS", "BANKBEES.NS", "JUNIORBEES.NS"])),
@@ -278,6 +291,51 @@ class PaperState:
 
     get_snapshots = get_account_history
 
+    def get_orders(self, limit: int = 100) -> list[dict]:
+        """Get recent simulated paper orders."""
+        rows = self._execute(
+            "SELECT order_id, symbol, side, quantity, order_type, limit_price, status, filled_quantity, avg_fill_price, commission, timestamp "
+            "FROM orders ORDER BY timestamp DESC LIMIT ?",
+            (limit,),
+        )
+        return [
+            {
+                "order_id": r[0],
+                "symbol": r[1],
+                "side": r[2],
+                "quantity": r[3],
+                "order_type": r[4],
+                "limit_price": r[5],
+                "status": r[6],
+                "filled_quantity": r[7],
+                "avg_fill_price": r[8],
+                "commission": r[9],
+                "timestamp": r[10],
+            }
+            for r in rows
+        ]
+
+    def get_fills(self, limit: int = 100) -> list[dict]:
+        """Get recent simulated paper fills."""
+        rows = self._execute(
+            "SELECT fill_id, order_id, symbol, side, quantity, price, commission, timestamp "
+            "FROM fills ORDER BY timestamp DESC LIMIT ?",
+            (limit,),
+        )
+        return [
+            {
+                "fill_id": r[0],
+                "order_id": r[1],
+                "symbol": r[2],
+                "side": r[3],
+                "quantity": r[4],
+                "price": r[5],
+                "commission": r[6],
+                "timestamp": r[7],
+            }
+            for r in rows
+        ]
+
 
 class PaperDataFeed:
     """Abstract base class for paper trading data feeds."""
@@ -357,6 +415,12 @@ class PaperEngine(BacktestEngine):
     """Paper trading engine - extends backtest engine for live operation."""
 
     def __init__(self, config: PaperConfig):
+        broker_name = str(config.broker).strip().lower()
+        if broker_name not in {"simulated", "mock", "paper", "alpaca"}:
+            raise LiveTradingProhibitedError(
+                f"Unsupported or live broker '{config.broker}'. Only simulated paper trading is permitted."
+            )
+
         # Create base backtest config
         bt_config = BacktestConfig(
             initial_capital=config.initial_capital,
@@ -394,6 +458,7 @@ class PaperEngine(BacktestEngine):
         self.peak_equity = config.initial_capital
         self.max_drawdown_hit = False
         self.daily_start_equity = config.initial_capital
+        self._last_trade_date: date | None = None
 
     def _setup_data_feed(self) -> None:
         """Initialize data feed based on config."""
@@ -434,9 +499,10 @@ class PaperEngine(BacktestEngine):
             # Save cash
             self.state.set_cash(self.portfolio.cash)
 
-            # Save snapshot
+            # Save snapshot using exchange-local naive wall-clock timestamp
+            ist_now = datetime.now(ZoneInfo(self.paper_config.timezone)).replace(tzinfo=None)
             self.state.save_snapshot(
-                datetime.now(), self.portfolio.cash, self.portfolio.total_value,
+                ist_now, self.portfolio.cash, self.portfolio.total_value,
                 self.portfolio.gross_exposure, self.portfolio.net_exposure
             )
 
@@ -519,6 +585,16 @@ class PaperEngine(BacktestEngine):
         current_qty = current_pos.quantity if current_pos else 0.0
         delta_qty = quantity if side == OrderSide.BUY else -quantity
         new_qty = current_qty + delta_qty
+        if self.config.portfolio_constraints.long_only and new_qty < -1e-9:
+            self.logger.warning("short_sale_rejected_long_only", symbol=symbol)
+            return False
+        if (
+            side == OrderSide.BUY
+            and self._is_cash_only()
+            and (quantity * price) > (self.portfolio.cash + 1e-6)
+        ):
+            self.logger.warning("insufficient_cash_for_buy", symbol=symbol, required=quantity * price, cash=self.portfolio.cash)
+            return False
         new_value = new_qty * price
 
         # Position size limit
@@ -558,17 +634,74 @@ class PaperEngine(BacktestEngine):
 
         return True
 
+    def is_within_market_hours(self, dt: datetime | None = None) -> bool:
+        """Return True if timestamp satisfies configured NSE calendar and market-hours gates."""
+        tz = ZoneInfo(self.paper_config.timezone)
+        if dt is None:
+            local_dt = datetime.now(tz)
+        elif dt.tzinfo is None:
+            local_dt = dt.replace(tzinfo=tz)
+        else:
+            local_dt = dt.astimezone(tz)
+
+        if self.paper_config.use_nse_calendar and not is_trading_day(local_dt.date()):
+            return False
+        if self.paper_config.enforce_market_hours:
+            if self.paper_config.use_nse_calendar:
+                return is_nse_market_open(local_dt)
+            open_h, open_m = (int(x) for x in self.paper_config.market_open.split(":"))
+            close_h, close_m = (int(x) for x in self.paper_config.market_close.split(":"))
+            return dt_time(open_h, open_m) <= local_dt.time() <= dt_time(close_h, close_m)
+        return True
+
+    def _submit_order(
+        self,
+        order: Order,
+        *,
+        append_order: bool = True,
+        override_price: float | None = None,
+        override_bid: float | None = None,
+        override_ask: float | None = None,
+        override_timestamp: datetime | None = None,
+    ) -> None:
+        """Submit simulated paper order and persist resulting order state."""
+        super()._submit_order(
+            order,
+            append_order=append_order,
+            override_price=override_price,
+            override_bid=override_bid,
+            override_ask=override_ask,
+            override_timestamp=override_timestamp,
+        )
+        self.state.save_order(order)
+
+    def _process_fill(self, fill: Fill, order: Order) -> None:
+        """Process simulated fill and persist order + fill ledger entries."""
+        super()._process_fill(fill, order)
+        self.state.save_order(order)
+        self.state.save_fill(fill)
+
     async def run_cycle(self) -> None:
         """Run one paper trading cycle."""
         self.logger.info("cycle_start")
         start_time = time.time()
 
         try:
-            # Update daily start equity at midnight
-            now = datetime.now()
-            if now.hour == 0 and now.minute < 5:
+            tz = ZoneInfo(self.paper_config.timezone)
+            now = datetime.now(tz).replace(tzinfo=None)
+
+            if (self.paper_config.use_nse_calendar or self.paper_config.enforce_market_hours) and not self.is_within_market_hours(now):
+                self.logger.info("outside_market_session", timestamp=now.isoformat())
+                return
+
+            # Reset daily equity baseline on exchange-local calendar day rollover
+            if self._last_trade_date is None or now.date() != self._last_trade_date:
+                self._last_trade_date = now.date()
                 self.daily_start_equity = self.portfolio.total_value
                 self.daily_pnl = 0.0
+                self._delivery_scrips_sold_today.clear()
+
+            self.current_time = now
 
             # Get latest bars for all symbols
             bar_data = {}
@@ -586,46 +719,80 @@ class PaperEngine(BacktestEngine):
             self._update_market_data_from_bars(bar_data)
             self.portfolio.mark_to_market(self.current_prices)
 
-            # Check risk limits
+            # Check risk limits and persist post-breach de-risked state
             if not self._check_risk_limits():
                 self.logger.warning("risk_limits_exceeded_reducing_exposure")
                 self._reduce_exposure()
+                self._record_state()
+                self._checkpoint()
                 return
 
             # Generate signals
-            bar_df = self._build_bar_dataframe(bar_data)
+            bar_df = self._build_bar_dataframe(bar_data, timestamp=now)
             if self.strategy:
-                signals = self.strategy.generate_signals(bar_df, datetime.now())
+                signals = self.strategy.generate_signals(bar_df, now)
+                if hasattr(self.strategy, "update_positions"):
+                    self.strategy.update_positions(self.portfolio.positions)
 
                 # Construct portfolio
                 target_weights = self._construct_portfolio(signals)
+                all_symbols = set(target_weights.index) | {
+                    s for s, p in self.portfolio.positions.items() if p.quantity != 0
+                }
 
-                # Rebalance with pre-trade risk checks
-                for symbol, target_weight in target_weights.items():
+                sells: list[Order] = []
+                buys: list[Order] = []
+                for sym_raw in sorted(all_symbols, key=str):
+                    symbol = str(sym_raw)
+                    target_weight = float(target_weights.get(symbol, 0.0))
+                    if self.config.portfolio_constraints.long_only and target_weight < 0.0:
+                        target_weight = 0.0
+
                     current_pos = self.portfolio.get_position(symbol)
-                    current_value = current_pos.market_value if current_pos else 0
+                    current_value = current_pos.market_value if current_pos else 0.0
                     target_value = self.portfolio.total_value * target_weight
                     diff = target_value - current_value
 
-                    if abs(diff) > self.portfolio.total_value * 0.001:  # 10 bps threshold
-                        price = self.current_prices.get(symbol, 0)
+                    if abs(diff) > self.portfolio.total_value * 0.001 or (
+                        target_weight == 0.0 and current_pos is not None and current_pos.quantity != 0
+                    ):
+                        price = self.current_prices.get(symbol, 0.0)
                         if price > 0:
                             qty = diff / price
                             if qty != 0:
                                 order_side = OrderSide.BUY if qty > 0 else OrderSide.SELL
-
-                                # Pre-trade risk check
-                                if self._check_pre_trade_risk(symbol, abs(qty),
-                                                              self.current_prices.get(symbol, price),
-                                                              order_side):
-                                    order = Order(
+                                if order_side == OrderSide.SELL and current_pos is not None and current_pos.quantity > 0 and self.config.portfolio_constraints.long_only:
+                                    qty_abs = min(abs(qty), current_pos.quantity)
+                                else:
+                                    qty_abs = abs(qty)
+                                if qty_abs > 0:
+                                    candidate = Order(
                                         symbol=symbol,
                                         side=order_side,
-                                        quantity=abs(qty),
+                                        quantity=qty_abs,
                                         order_type=OrderType.MARKET,
-                                        timestamp=datetime.now(),
+                                        signal_timestamp=now,
+                                        submitted_timestamp=now,
+                                        timestamp=now,
                                     )
-                                    self._submit_order(order)
+                                    if order_side == OrderSide.SELL:
+                                        sells.append(candidate)
+                                    else:
+                                        buys.append(candidate)
+
+                # Execute sells before buys to free settled simulation cash
+                for order in sells:
+                    px = self.current_prices.get(order.symbol, 0.0)
+                    if px > 0 and self._check_pre_trade_risk(order.symbol, order.quantity, px, order.side):
+                        self._submit_order(order)
+
+                if buys and self._is_cash_only():
+                    buys = self._scale_buys_to_cash(buys, self.current_prices)
+
+                for order in buys:
+                    px = self.current_prices.get(order.symbol, 0.0)
+                    if px > 0 and self._check_pre_trade_risk(order.symbol, order.quantity, px, order.side):
+                        self._submit_order(order)
 
             # Record state
             self._record_state()
@@ -644,22 +811,31 @@ class PaperEngine(BacktestEngine):
             raise
 
     def _update_market_data_from_bars(self, bar_data: dict[str, dict]) -> None:
-        """Update market data from bar dictionary."""
+        """Update market data, bid/ask quotes, and volume histories from bar dictionary."""
+        half_spread = max(0.0, self.paper_config.execution.spread_bps) / 20000.0
         for symbol, bar in bar_data.items():
             if "close" in bar:
-                self.current_prices[symbol] = bar["close"]
-            if "bid" in bar:
-                self.current_bid[symbol] = bar["bid"]
-            if "ask" in bar:
-                self.current_ask[symbol] = bar["ask"]
+                close_px = float(bar["close"])
+                self.current_prices[symbol] = close_px
+                self.current_bid[symbol] = float(bar["bid"]) if "bid" in bar else close_px * (1.0 - half_spread)
+                self.current_ask[symbol] = float(bar["ask"]) if "ask" in bar else close_px * (1.0 + half_spread)
+            else:
+                if "bid" in bar:
+                    self.current_bid[symbol] = float(bar["bid"])
+                if "ask" in bar:
+                    self.current_ask[symbol] = float(bar["ask"])
+
+            vol = float(bar.get("volume", 0.0))
+            self.current_volume[symbol] = vol
+            self.volume_history.setdefault(symbol, []).append(vol)
 
             # Update price history
-            if symbol not in self.price_history:
-                self.price_history[symbol] = []
-            self.price_history[symbol].append(self.current_prices[symbol])
+            if symbol in self.current_prices:
+                self.price_history.setdefault(symbol, []).append(self.current_prices[symbol])
 
-    def _build_bar_dataframe(self, bar_data: dict[str, dict]) -> pd.DataFrame:
+    def _build_bar_dataframe(self, bar_data: dict[str, dict], timestamp: datetime | None = None) -> pd.DataFrame:
         """Build DataFrame from bar data for strategy."""
+        ts = timestamp or datetime.now(ZoneInfo(self.paper_config.timezone)).replace(tzinfo=None)
         dfs = []
         for symbol, bar in bar_data.items():
             df = pd.DataFrame({
@@ -668,7 +844,7 @@ class PaperEngine(BacktestEngine):
                 (symbol, "low"): [bar.get("low", bar.get("close", 0))],
                 (symbol, "close"): [bar.get("close", 0)],
                 (symbol, "volume"): [bar.get("volume", 0)],
-            }, index=[datetime.now()])
+            }, index=[ts])
             dfs.append(df)
         return pd.concat(dfs, axis=1) if dfs else pd.DataFrame()
 
@@ -684,12 +860,19 @@ class PaperEngine(BacktestEngine):
             market_open=paper_config.market_open,
             market_close=paper_config.market_close,
             timezone=paper_config.timezone,
+            enforce_market_hours=getattr(paper_config, "enforce_market_hours", False),
+            use_nse_calendar=getattr(paper_config, "use_nse_calendar", False),
             execution=ExecutionConfig(
                 commission_bps=paper_config.execution.commission_bps,
                 spread_bps=paper_config.execution.spread_bps,
                 slippage_bps=paper_config.execution.slippage_bps,
+                market_impact_bps=getattr(paper_config.execution, "market_impact_bps", 0.0),
+                min_commission=getattr(paper_config.execution, "min_commission", 0.0),
                 fill_probability=paper_config.execution.fill_probability,
                 partial_fill_prob=paper_config.execution.partial_fill_prob,
+                use_indian_costs=getattr(paper_config.execution, "use_indian_costs", True),
+                circuit_breaker_band_pct=getattr(paper_config.execution, "circuit_breaker_band_pct", 0.20),
+                circuit_bands=getattr(paper_config.execution, "circuit_bands", {}),
             ),
             data_provider=paper_config.data.provider,
             symbols=paper_config.data.symbols,
@@ -721,7 +904,17 @@ def create_paper_engine_from_yaml(config_path: str) -> PaperEngine:
     with open(path, encoding="utf-8") as f:
         cfg = yaml.safe_load(f) or {}
 
+    live_cfg = cfg.get("live_trading", {})
+    if isinstance(live_cfg, dict) and live_cfg.get("enabled", False):
+        raise LiveTradingProhibitedError(
+            "Real-money live trading is strictly prohibited in AegisQuant. Disable 'live_trading.enabled'."
+        )
+
     paper_config = cfg.get("paper_trading", {})
+    if isinstance(paper_config, dict) and paper_config.get("paper") is False:
+        raise LiveTradingProhibitedError(
+            "Non-paper (live) trading mode is prohibited in AegisQuant."
+        )
     return PaperEngine(PaperConfig.from_dict(paper_config))
 
 

@@ -1,10 +1,17 @@
-"""Abstract broker adapter interface for live and paper execution."""
+"""Abstract broker adapter interface for simulated paper execution.
+
+Live real-money broker transmission is intentionally prohibited in AegisQuant V2.
+"""
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from typing import Any
 
 from quant.backtest.types import Order, Position
+
+
+class LiveTradingProhibitedError(RuntimeError):
+    """Raised when any code attempts to enable live real-money order routing."""
 
 
 class BrokerAdapter(ABC):

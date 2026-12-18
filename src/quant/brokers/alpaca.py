@@ -5,12 +5,12 @@ from datetime import datetime
 from typing import Any
 
 from quant.backtest.types import Order, OrderSide, OrderStatus, Position
-from quant.brokers.base import BrokerAdapter
+from quant.brokers.base import BrokerAdapter, LiveTradingProhibitedError
 from quant.production.monitoring import get_logger
 
 
 class AlpacaAdapter(BrokerAdapter):
-    """Broker adapter for Alpaca paper / live REST and WebSocket APIs."""
+    """Deprecated US paper-only compatibility stub (live trading is blocked)."""
 
     def __init__(
         self,
@@ -19,10 +19,14 @@ class AlpacaAdapter(BrokerAdapter):
         paper: bool = True,
         base_url: str | None = None,
     ):
+        if not paper:
+            raise LiveTradingProhibitedError(
+                "Live broker execution is strictly prohibited in AegisQuant V2."
+            )
         self.api_key = api_key or ""
         self.secret_key = secret_key or ""
-        self.paper = paper
-        self.base_url = base_url or ("https://paper-api.alpaca.markets" if paper else "https://api.alpaca.markets")
+        self.paper = True
+        self.base_url = base_url or "simulated://paper-only"
         self.logger = get_logger("brokers.alpaca")
         self._connected = False
         self._positions: dict[str, Position] = {}
