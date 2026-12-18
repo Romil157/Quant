@@ -64,7 +64,7 @@ reports/runs/
 reports/backtest/
 reports/benchmark/
 
-# PDF Manuals and Guides (User Requested No Git Push)
+# PDF Manuals, Guides, and Docs (User Requested No Git Push)
 *.pdf
-docs/screenshots/
+docs/
 reports/*.png
