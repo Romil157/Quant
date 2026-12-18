@@ -113,19 +113,23 @@ class ExecutionSimulator:
         # Determine execution price
         if order.order_type == OrderType.MARKET:
             exec_price = self._get_market_execution_price(order, market_price, bid, ask)
+            exec_price = self._apply_slippage(exec_price, order.side)
+            exec_price = self._apply_market_impact(exec_price, order.side, order.remaining_quantity, adv)
         else:
-            # Limit order fills at limit price (or better)
+            # Limit order fills at limit price (or better) and must never breach limit_price
             exec_price = order.limit_price or market_price
             if order.side == OrderSide.BUY:
                 exec_price = min(exec_price, ask or market_price)
+                exec_price = self._apply_slippage(exec_price, order.side)
+                exec_price = self._apply_market_impact(exec_price, order.side, order.remaining_quantity, adv)
+                if order.limit_price is not None:
+                    exec_price = min(exec_price, order.limit_price)
             else:
                 exec_price = max(exec_price, bid or market_price)
-
-        # Apply slippage
-        exec_price = self._apply_slippage(exec_price, order.side)
-
-        # Apply market impact
-        exec_price = self._apply_market_impact(exec_price, order.side, order.quantity, adv)
+                exec_price = self._apply_slippage(exec_price, order.side)
+                exec_price = self._apply_market_impact(exec_price, order.side, order.remaining_quantity, adv)
+                if order.limit_price is not None:
+                    exec_price = max(exec_price, order.limit_price)
 
         # Re-check circuit breaker on final executed price
         if prev_close is not None and prev_close > 0:
@@ -139,10 +143,11 @@ class ExecutionSimulator:
                 if order.side == OrderSide.SELL and exec_price <= (lower_circuit + eps):
                     return None
 
-        # Determine fill quantity
-        fill_qty = order.quantity
+        # Determine fill quantity (against remaining_quantity for partial fills)
+        target_qty = order.remaining_quantity if order.remaining_quantity > 0 else order.quantity
+        fill_qty = target_qty
         if self.rng.random() < self.config.partial_fill_prob:
-            fill_qty = order.quantity * self.rng.uniform(0.1, 0.9)
+            fill_qty = target_qty * self.rng.uniform(0.1, 0.9)
 
         fill_time = timestamp or order.timestamp or datetime.now()
 

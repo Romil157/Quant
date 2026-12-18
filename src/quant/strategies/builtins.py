@@ -128,6 +128,8 @@ class PairTradingStrategy(Strategy):
         self.exit_z = exit_z
         self.rebalance_freq = rebalance_freq
         self.last_rebalance: datetime | None = None
+        self._bar_count: int = 0
+        self._last_rebalance_bar: int | None = None
         self.ratio_history: pd.Series | None = None
         self.current_state: int = 0  # -1, 0, +1
 
@@ -136,16 +138,11 @@ class PairTradingStrategy(Strategy):
         data: pd.DataFrame,
         current_time: datetime,
     ) -> pd.Series:
-        if self.last_rebalance is not None:
-            days_since = (current_time - self.last_rebalance).days
-            if days_since < self.rebalance_freq:
-                return pd.Series(dtype=float)
-
-        self.last_rebalance = current_time
-
         symbols = extract_symbols(data)
         if len(symbols) < 2:
             return pd.Series(dtype=float)
+
+        self._bar_count += 1
 
         leg_a, leg_b = symbols[0], symbols[1]
         price_a = _close_price(data, leg_a)
@@ -157,6 +154,12 @@ class PairTradingStrategy(Strategy):
         if self.ratio_history is None:
             self.ratio_history = pd.Series(dtype=float)
         self.ratio_history.loc[current_time] = ratio
+
+        if self._last_rebalance_bar is not None and (self._bar_count - self._last_rebalance_bar) < self.rebalance_freq:
+            return pd.Series(dtype=float)
+
+        self.last_rebalance = current_time
+        self._last_rebalance_bar = self._bar_count
 
         if len(self.ratio_history) < self.lookback:
             return pd.Series(dtype=float)

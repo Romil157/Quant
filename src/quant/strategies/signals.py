@@ -32,6 +32,8 @@ class BaseSignalStrategy(Strategy):
         self.rebalance_freq = rebalance_freq
         self.last_rebalance: datetime | None = None
         self.positions: dict[str, float] = {}
+        self._bar_count: int = 0
+        self._last_rebalance_bar: int | None = None
 
     def _extract_symbols(self, data: pd.DataFrame) -> list[str]:
         return extract_symbols(data)
@@ -48,10 +50,14 @@ class BaseSignalStrategy(Strategy):
         return ohlc
 
     def _should_rebalance(self, current_time: datetime) -> bool:
-        """Check whether enough time has passed since last rebalance."""
-        if self.last_rebalance is None:
+        """Check whether enough trading bars have elapsed since last rebalance."""
+        if self._last_rebalance_bar is None:
             return True
-        return (current_time - self.last_rebalance).days >= self.rebalance_freq
+        return (self._bar_count - self._last_rebalance_bar) >= self.rebalance_freq
+
+    def _mark_rebalanced(self, current_time: datetime) -> None:
+        self.last_rebalance = current_time
+        self._last_rebalance_bar = self._bar_count
 
     def update_positions(self, positions: dict[str, float]) -> None:
         """Update tracked positions from portfolio."""
@@ -82,6 +88,8 @@ class MomentumSignalStrategy(BaseSignalStrategy):
         symbols = self._extract_symbols(data)
         if not symbols:
             return pd.Series(dtype=float)
+
+        self._bar_count += 1
 
         # Update price history on every bar
         for symbol in symbols:
@@ -123,9 +131,11 @@ class MomentumSignalStrategy(BaseSignalStrategy):
             if total > 0:
                 top_signals = {k: v / total for k, v in sorted_signals}
             else:
-                top_signals = dict(sorted_signals)
+                abs_total = sum(abs(v) for _, v in sorted_signals)
+                if abs_total > 0:
+                    top_signals = {k: 1.0 / len(sorted_signals) for k, _ in sorted_signals}
 
-        self.last_rebalance = current_time
+        self._mark_rebalanced(current_time)
         return pd.Series(top_signals, dtype=float)
 
 
@@ -160,29 +170,31 @@ class MeanReversionSignalStrategy(BaseSignalStrategy):
         data: pd.DataFrame,
         current_time: datetime,
     ) -> pd.Series:
-        if not self._should_rebalance(current_time):
-            return pd.Series(dtype=float)
-
         symbols = self._extract_symbols(data)
         if not symbols:
+            return pd.Series(dtype=float)
+
+        self._bar_count += 1
+
+        # Always update price history on every bar before rebalance gating
+        for symbol in symbols:
+            close_col = (symbol, "close")
+            if close_col in data.columns:
+                price = data[close_col].iloc[-1]
+                if symbol not in self.price_history:
+                    self.price_history[symbol] = pd.Series([price], index=[current_time], dtype=float)
+                else:
+                    self.price_history[symbol].loc[current_time] = price
+
+        if not self._should_rebalance(current_time):
             return pd.Series(dtype=float)
 
         signals = {}
         min_bars = max(self.rsi_window, self.bb_window, self.zscore_window)
 
         for symbol in symbols:
-            close_col = (symbol, "close")
-            if close_col not in data.columns:
-                continue
-
-            price = data[close_col].iloc[-1]
-            if symbol not in self.price_history:
-                self.price_history[symbol] = pd.Series([price], index=[current_time], dtype=float)
-            else:
-                self.price_history[symbol].loc[current_time] = price
-
-            prices = self.price_history[symbol]
-            if len(prices) < min_bars:
+            prices = self.price_history.get(symbol)
+            if prices is None or len(prices) < min_bars:
                 continue
 
             rsi_val = rsi(prices, self.rsi_window).iloc[-1]
@@ -203,7 +215,7 @@ class MeanReversionSignalStrategy(BaseSignalStrategy):
             elif current_pos < 0:
                 signals[symbol] = 0.0 if (rsi_val < 50 or bb_pos < 0.5 or zscore < self.zscore_exit) else -1.0
 
-        self.last_rebalance = current_time
+        self._mark_rebalanced(current_time)
         return pd.Series(signals, dtype=float)
 
 
@@ -232,50 +244,59 @@ class BreakoutSignalStrategy(BaseSignalStrategy):
         data: pd.DataFrame,
         current_time: datetime,
     ) -> pd.Series:
-        if not self._should_rebalance(current_time):
-            return pd.Series(dtype=float)
-
         symbols = self._extract_symbols(data)
         if not symbols:
             return pd.Series(dtype=float)
 
-        signals = {}
-        min_bars = max(self.entry_window, self.exit_window, self.atr_window)
+        self._bar_count += 1
 
+        # Always ingest OHLC bars on every bar before rebalance check
         for symbol in symbols:
             ohlc = self._get_ohlc(data, symbol)
             if ohlc is None:
                 continue
-
             if symbol not in self._bars:
                 self._bars[symbol] = []
             self._bars[symbol].append(ohlc)
 
-            if len(self._bars[symbol]) < min_bars:
+        if not self._should_rebalance(current_time):
+            return pd.Series(dtype=float)
+
+        signals = {}
+        min_bars = max(self.entry_window, self.exit_window, self.atr_window) + 1
+
+        for symbol in symbols:
+            bars = self._bars.get(symbol)
+            if not bars or len(bars) < min_bars:
                 continue
 
-            hist = pd.DataFrame(self._bars[symbol])
+            hist = pd.DataFrame(bars)
             self.price_history[symbol] = hist
 
+            # Compare close_t against prior-window Donchian levels (excluding bar t)
             upper_entry, lower_entry = breakout_levels(hist["high"], hist["low"], self.entry_window)
             upper_exit, lower_exit = breakout_levels(hist["high"], hist["low"], self.exit_window)
             atr_vals = atr(hist["high"], hist["low"], hist["close"], self.atr_window)
             current_atr = atr_vals.iloc[-1]
             current_price = hist["close"].iloc[-1]
+            prior_upper_entry = upper_entry.iloc[-2]
+            prior_lower_entry = lower_entry.iloc[-2]
+            prior_upper_exit = upper_exit.iloc[-2]
+            prior_lower_exit = lower_exit.iloc[-2]
             current_pos = self.positions.get(symbol, 0.0)
 
             if current_pos == 0:
-                if current_price >= upper_entry.iloc[-1]:
+                if current_price > prior_upper_entry:
                     signals[symbol] = 1.0
                     self.trailing_stops[symbol] = current_price - self.atr_mult * current_atr
-                elif current_price <= lower_entry.iloc[-1]:
+                elif current_price < prior_lower_entry:
                     signals[symbol] = -1.0
                     self.trailing_stops[symbol] = current_price + self.atr_mult * current_atr
             elif current_pos > 0:
                 new_stop = current_price - self.atr_mult * current_atr
                 self.trailing_stops[symbol] = max(self.trailing_stops.get(symbol, 0.0), new_stop)
 
-                if current_price <= self.trailing_stops[symbol] or current_price <= lower_exit.iloc[-1]:
+                if current_price <= self.trailing_stops[symbol] or current_price < prior_lower_exit:
                     signals[symbol] = 0.0
                     self.trailing_stops.pop(symbol, None)
                 else:
@@ -284,13 +305,13 @@ class BreakoutSignalStrategy(BaseSignalStrategy):
                 new_stop = current_price + self.atr_mult * current_atr
                 self.trailing_stops[symbol] = min(self.trailing_stops.get(symbol, float("inf")), new_stop)
 
-                if current_price >= self.trailing_stops[symbol] or current_price >= upper_exit.iloc[-1]:
+                if current_price >= self.trailing_stops[symbol] or current_price > prior_upper_exit:
                     signals[symbol] = 0.0
                     self.trailing_stops.pop(symbol, None)
                 else:
                     signals[symbol] = -1.0
 
-        self.last_rebalance = current_time
+        self._mark_rebalanced(current_time)
         return pd.Series(signals, dtype=float)
 
 
@@ -317,29 +338,31 @@ class MACDMomentumStrategy(BaseSignalStrategy):
         data: pd.DataFrame,
         current_time: datetime,
     ) -> pd.Series:
-        if not self._should_rebalance(current_time):
-            return pd.Series(dtype=float)
-
         symbols = self._extract_symbols(data)
         if not symbols:
+            return pd.Series(dtype=float)
+
+        self._bar_count += 1
+
+        # Always ingest close price on every bar
+        for symbol in symbols:
+            close_col = (symbol, "close")
+            if close_col in data.columns:
+                price = data[close_col].iloc[-1]
+                if symbol not in self.price_history:
+                    self.price_history[symbol] = pd.Series([price], index=[current_time], dtype=float)
+                else:
+                    self.price_history[symbol].loc[current_time] = price
+
+        if not self._should_rebalance(current_time):
             return pd.Series(dtype=float)
 
         signals = {}
         min_bars = max(self.slow, self.trend_window)
 
         for symbol in symbols:
-            close_col = (symbol, "close")
-            if close_col not in data.columns:
-                continue
-
-            price = data[close_col].iloc[-1]
-            if symbol not in self.price_history:
-                self.price_history[symbol] = pd.Series([price], index=[current_time], dtype=float)
-            else:
-                self.price_history[symbol].loc[current_time] = price
-
-            prices = self.price_history[symbol]
-            if len(prices) < min_bars:
+            prices = self.price_history.get(symbol)
+            if prices is None or len(prices) < min_bars:
                 continue
 
             macd_line, signal_line, histogram = macd(prices, self.fast, self.slow, self.signal)
@@ -358,7 +381,7 @@ class MACDMomentumStrategy(BaseSignalStrategy):
             else:
                 signals[symbol] = 0.0
 
-        self.last_rebalance = current_time
+        self._mark_rebalanced(current_time)
         return pd.Series(signals, dtype=float)
 
 
@@ -385,15 +408,14 @@ class DualMomentumStrategy(BaseSignalStrategy):
         data: pd.DataFrame,
         current_time: datetime,
     ) -> pd.Series:
-        if not self._should_rebalance(current_time):
-            return pd.Series(dtype=float)
-
         symbols = self._extract_symbols(data)
         if not symbols:
             return pd.Series(dtype=float)
 
+        self._bar_count += 1
         risky_symbols = [s for s in symbols if s != self.risk_free_symbol]
 
+        # Always ingest prices on every bar
         for symbol in risky_symbols:
             close_col = (symbol, "close")
             if close_col in data.columns:
@@ -402,6 +424,9 @@ class DualMomentumStrategy(BaseSignalStrategy):
                     self.price_history[symbol] = pd.Series([price], index=[current_time], dtype=float)
                 else:
                     self.price_history[symbol].loc[current_time] = price
+
+        if not self._should_rebalance(current_time):
+            return pd.Series(dtype=float)
 
         skip_bars = self.skip_month * 21
         total_lookback = self.lookback + skip_bars
@@ -431,5 +456,5 @@ class DualMomentumStrategy(BaseSignalStrategy):
                 if s not in signals:
                     signals[s] = 0.0
 
-        self.last_rebalance = current_time
+        self._mark_rebalanced(current_time)
         return pd.Series(signals, dtype=float)

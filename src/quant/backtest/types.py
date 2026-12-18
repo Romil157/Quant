@@ -32,6 +32,9 @@ class Order:
     limit_price: float | None = None
     order_id: str | None = None
     timestamp: datetime | None = None
+    signal_timestamp: datetime | None = None
+    submitted_timestamp: datetime | None = None
+    eligible_timestamp: datetime | None = None
     status: OrderStatus = OrderStatus.PENDING
     filled_quantity: float = 0.0
     avg_fill_price: float = 0.0
@@ -164,9 +167,20 @@ class Portfolio:
                 pos.realized_pnl += realized
                 pos.quantity += quantity
 
+        # Keep market_value and unrealized_pnl immediately consistent after every fill.
+        if pos.quantity == 0:
+            pos.market_value = 0.0
+            pos.unrealized_pnl = 0.0
+        else:
+            pos.market_value = pos.quantity * price
+            pos.unrealized_pnl = pos.quantity * (price - pos.avg_price)
+
     def mark_to_market(self, prices: dict[str, float]) -> None:
         for symbol, pos in self.positions.items():
-            if symbol in prices and pos.quantity != 0:
+            if pos.quantity == 0:
+                pos.market_value = 0.0
+                pos.unrealized_pnl = 0.0
+            elif symbol in prices:
                 pos.market_value = pos.quantity * prices[symbol]
                 pos.unrealized_pnl = pos.quantity * (prices[symbol] - pos.avg_price)
 

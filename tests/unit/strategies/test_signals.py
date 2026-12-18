@@ -210,3 +210,39 @@ def test_dual_momentum_cash_allocation():
 
     # When all risky assets have negative momentum, should allocate to CASH
     # (Implementation dependent)
+
+
+def test_strategies_ingest_every_bar_and_breakout_triggers_above_prior_high() -> None:
+    """Verify DualMomentum ingests every bar regardless of rebalance_freq and Breakout uses prior high."""
+    dm = DualMomentumStrategy(lookback=21, skip_month=1, n_assets=2, rebalance_freq=21)
+    base = datetime(2024, 1, 1)
+    for i in range(45):
+        ts = base + pd.Timedelta(days=i)
+        bar = pd.concat(
+            [
+                create_test_bar("NIFTYBEES.NS", 100.0 * (1.002**i), ts),
+                create_test_bar("BANKBEES.NS", 100.0 * (1.001**i), ts),
+            ],
+            axis=1,
+        )
+        dm.generate_signals(bar, ts)
+    assert len(dm.price_history["NIFTYBEES.NS"]) == 45
+
+    bo = BreakoutSignalStrategy(entry_window=5, exit_window=3, atr_window=5, rebalance_freq=1)
+    for i in range(7):
+        ts = base + pd.Timedelta(days=i)
+        # First 6 bars flat around 100; bar 6 closes at 110 with high=112 (> close)
+        px = 100.0 if i < 6 else 110.0
+        high_px = 101.0 if i < 6 else 112.0
+        bar = pd.DataFrame(
+            {
+                ("TCS.NS", "open"): [px * 0.99],
+                ("TCS.NS", "high"): [high_px],
+                ("TCS.NS", "low"): [px * 0.98],
+                ("TCS.NS", "close"): [px],
+                ("TCS.NS", "volume"): [100_000],
+            },
+            index=[ts],
+        )
+        sig = bo.generate_signals(bar, ts)
+    assert sig.get("TCS.NS") == 1.0
