@@ -79,3 +79,25 @@ def test_validate_no_missing_timestamps_with_nse_calendar():
     res = validate_no_missing_timestamps(df, exclude_holidays=True)
     assert res.is_valid
     assert res.metrics.get("missing_timestamps") == 0
+
+
+def test_no_phantom_weekday_holidays_and_sunday_muhurat_settlement():
+    """NSE does not shift weekend holidays to adjacent weekdays, nor settle on Sundays."""
+    cal = NSEHolidayCalendar()
+    holidays_2025 = set(cal.holidays(start=date(2025, 1, 1), end=date(2025, 12, 31)).date)
+    holidays_2026 = set(cal.holidays(start=date(2026, 1, 1), end=date(2026, 12, 31)).date)
+
+    # Jan 26 2025 (Sun) and Aug 15 2026 (Sat) must NOT create Mon/Fri phantom closures
+    assert date(2025, 1, 27) not in holidays_2025
+    assert date(2026, 8, 14) not in holidays_2026
+    assert is_trading_day(date(2025, 1, 27), cal) is True
+    assert is_trading_day(date(2026, 8, 14), cal) is True
+
+    # return_name=True returns named holiday Series
+    named = cal.holidays(start=date(2024, 1, 1), end=date(2024, 12, 31), return_name=True)
+    assert isinstance(named, pd.Series)
+    assert named.loc[pd.Timestamp("2024-01-26")] == "Republic Day"
+
+    # Pre-2023 uses T+2; Friday Nov 10, 2023 -> Sunday Nov 12 Muhurat skipped for settlement -> Mon Nov 13
+    assert get_settlement_date(date(2022, 5, 2), calendar=cal) == date(2022, 5, 5)  # May 3 Id-Ul-Fitr holiday + T+2
+    assert get_settlement_date(date(2023, 11, 10), lag_days=1, calendar=cal) == date(2023, 11, 13)

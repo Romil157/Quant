@@ -1,13 +1,17 @@
 """
 src/quant/backtest/india_costs.py
 
-Indian statutory + brokerage cost model for equity delivery, intraday,
-futures, and options trades. Replaces the single commission abstraction
-in execution.py with a composable, trade-type-aware stack.
+Centralized, versioned, effective-dated Indian statutory + brokerage cost model
+for NSE and BSE equity delivery, equity intraday, futures, and options trades.
 
-All rates are configurable so historical backtests spanning a rate change
-(e.g., the April 2026 STT revision) apply the correct rate for each trade's
-date, not today's rate retroactively.
+Primary regulatory sources:
+- Securities Transaction Tax (STT): Finance Act 2004, Finance Act 2023,
+  Finance (No. 2) Act 2024 (w.e.f. 2024-10-01), Finance Act 2026 (w.e.f. 2026-04-01).
+- Stamp Duty: Indian Stamp Act amendments effective 2020-07-01.
+- Exchange Transaction Charges: SEBI "True to Label" Circular
+  SEBI/HO/MRD/TPD-1/P/CIR/2024/92 (w.e.f. 2024-10-01) & NSE/BSE schedules.
+- SEBI Turnover Fee: SEBI (Payment of Fees) Regulations (₹10 per crore).
+- GST: 18% on (Brokerage + Exchange Transaction Charges + SEBI Fee + DP Charges).
 """
 
 from __future__ import annotations
@@ -15,6 +19,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import date
 from enum import StrEnum
+
+COST_MODEL_VERSION = "2026.2.0"
 
 
 class TradeType(StrEnum):
@@ -29,97 +35,368 @@ class OrderSide(StrEnum):
     SELL = "sell"
 
 
+class Exchange(StrEnum):
+    NSE = "NSE"
+    BSE = "BSE"
+
+
+@dataclass(frozen=True)
+class StatutoryRateMetadata:
+    """Audit metadata for a statutory or regulatory charge schedule entry."""
+
+    charge_name: str
+    segment: str
+    applicability: str
+    calculation_base: str
+    rate: float
+    effective_from: date
+    effective_to: date | None
+    source: str
+    circular: str
+    verified_date: date
+    verified: bool
+    rounding_convention: str
+
+
+STATUTORY_RATE_METADATA: tuple[StatutoryRateMetadata, ...] = (
+    StatutoryRateMetadata(
+        charge_name="STT",
+        segment="equity_delivery",
+        applicability="BUY & SELL",
+        calculation_base="Turnover",
+        rate=0.001,
+        effective_from=date(2004, 10, 1),
+        effective_to=None,
+        source="Income Tax Department / Finance Act",
+        circular="Finance (No. 2) Act 2004",
+        verified_date=date(2026, 12, 18),
+        verified=True,
+        rounding_convention="Nearest rupee (paise >= 50 rounds up)",
+    ),
+    StatutoryRateMetadata(
+        charge_name="STT",
+        segment="equity_intraday",
+        applicability="SELL only",
+        calculation_base="Turnover",
+        rate=0.00025,
+        effective_from=date(2004, 10, 1),
+        effective_to=None,
+        source="Income Tax Department / Finance Act",
+        circular="Finance Act",
+        verified_date=date(2026, 12, 18),
+        verified=True,
+        rounding_convention="Nearest rupee (paise >= 50 rounds up)",
+    ),
+    StatutoryRateMetadata(
+        charge_name="STT",
+        segment="futures",
+        applicability="SELL only",
+        calculation_base="Turnover",
+        rate=0.000125,
+        effective_from=date(2023, 4, 1),
+        effective_to=date(2024, 9, 30),
+        source="Income Tax Department / Finance Act 2023",
+        circular="Finance Act 2023",
+        verified_date=date(2026, 12, 18),
+        verified=True,
+        rounding_convention="Nearest rupee",
+    ),
+    StatutoryRateMetadata(
+        charge_name="STT",
+        segment="futures",
+        applicability="SELL only",
+        calculation_base="Turnover",
+        rate=0.0002,
+        effective_from=date(2024, 10, 1),
+        effective_to=date(2026, 3, 31),
+        source="Income Tax Department / Finance (No. 2) Act 2024",
+        circular="Finance (No. 2) Act 2024",
+        verified_date=date(2026, 12, 18),
+        verified=True,
+        rounding_convention="Nearest rupee",
+    ),
+    StatutoryRateMetadata(
+        charge_name="STT",
+        segment="futures",
+        applicability="SELL only",
+        calculation_base="Turnover",
+        rate=0.0005,
+        effective_from=date(2026, 4, 1),
+        effective_to=None,
+        source="Income Tax Department / Finance Act 2026",
+        circular="Union Budget 2026-27 / Finance Act 2026",
+        verified_date=date(2026, 12, 18),
+        verified=True,
+        rounding_convention="Nearest rupee",
+    ),
+    StatutoryRateMetadata(
+        charge_name="STT",
+        segment="options",
+        applicability="SELL only (on premium)",
+        calculation_base="Premium Turnover",
+        rate=0.000625,
+        effective_from=date(2023, 4, 1),
+        effective_to=date(2024, 9, 30),
+        source="Income Tax Department / Finance Act 2023",
+        circular="Finance Act 2023",
+        verified_date=date(2026, 12, 18),
+        verified=True,
+        rounding_convention="Nearest rupee",
+    ),
+    StatutoryRateMetadata(
+        charge_name="STT",
+        segment="options",
+        applicability="SELL only (on premium)",
+        calculation_base="Premium Turnover",
+        rate=0.0010,
+        effective_from=date(2024, 10, 1),
+        effective_to=date(2026, 3, 31),
+        source="Income Tax Department / Finance (No. 2) Act 2024",
+        circular="Finance (No. 2) Act 2024",
+        verified_date=date(2026, 12, 18),
+        verified=True,
+        rounding_convention="Nearest rupee",
+    ),
+    StatutoryRateMetadata(
+        charge_name="STT",
+        segment="options",
+        applicability="SELL only (on premium)",
+        calculation_base="Premium Turnover",
+        rate=0.0015,
+        effective_from=date(2026, 4, 1),
+        effective_to=None,
+        source="Income Tax Department / Finance Act 2026",
+        circular="Union Budget 2026-27 / Finance Act 2026",
+        verified_date=date(2026, 12, 18),
+        verified=True,
+        rounding_convention="Nearest rupee",
+    ),
+    StatutoryRateMetadata(
+        charge_name="Stamp Duty",
+        segment="equity_delivery / intraday / futures / options",
+        applicability="BUY only",
+        calculation_base="Turnover (or Premium for options)",
+        rate=0.00015,
+        effective_from=date(2020, 7, 1),
+        effective_to=None,
+        source="Indian Stamp Act (Central Amendment 2019)",
+        circular="w.e.f. 2020-07-01",
+        verified_date=date(2026, 12, 18),
+        verified=True,
+        rounding_convention="Unrounded / broker contract note convention",
+    ),
+    StatutoryRateMetadata(
+        charge_name="Exchange Transaction Charge (NSE)",
+        segment="equity_cash / futures / options",
+        applicability="BUY & SELL",
+        calculation_base="Turnover (or Premium for options)",
+        rate=0.0000297,
+        effective_from=date(2024, 10, 1),
+        effective_to=None,
+        source="NSE / SEBI True-to-Label Circular",
+        circular="SEBI/HO/MRD/TPD-1/P/CIR/2024/92",
+        verified_date=date(2026, 12, 18),
+        verified=True,
+        rounding_convention="Exact",
+    ),
+    StatutoryRateMetadata(
+        charge_name="Exchange Transaction Charge (BSE)",
+        segment="equity_cash (Group A/B)",
+        applicability="BUY & SELL",
+        calculation_base="Turnover",
+        rate=0.0000375,
+        effective_from=date(2024, 10, 1),
+        effective_to=date(2026, 12, 31),
+        source="BSE Notice / SEBI True-to-Label Circular",
+        circular="SEBI/HO/MRD/TPD-1/P/CIR/2024/92",
+        verified_date=date(2026, 12, 18),
+        verified=True,
+        rounding_convention="Exact",
+    ),
+    StatutoryRateMetadata(
+        charge_name="SEBI Turnover Fee",
+        segment="all",
+        applicability="BUY & SELL",
+        calculation_base="Turnover",
+        rate=0.0000010,
+        effective_from=date(2020, 1, 1),
+        effective_to=None,
+        source="SEBI (Payment of Fees) Regulations",
+        circular="₹10 per crore",
+        verified_date=date(2026, 12, 18),
+        verified=True,
+        rounding_convention="Exact",
+    ),
+    StatutoryRateMetadata(
+        charge_name="GST",
+        segment="all",
+        applicability="BUY & SELL",
+        calculation_base="Brokerage + Exchange Txn + SEBI Fee + DP Charge",
+        rate=0.18,
+        effective_from=date(2017, 7, 1),
+        effective_to=None,
+        source="CBIC GST Act",
+        circular="18% GST on financial services",
+        verified_date=date(2026, 12, 18),
+        verified=True,
+        rounding_convention="Exact",
+    ),
+)
+
+
 @dataclass(frozen=True)
 class STTRateSchedule:
-    """
-    STT rates are statutory and have changed over time (most recently the
-    April 2026 Budget revision). Store as an effective-dated schedule so a
-    backtest correctly applies the rate that was live on the trade date,
-    rather than a single hardcoded constant.
-    """
+    """Effective-dated Securities Transaction Tax (STT) rate schedule."""
+
     effective_from: date
-    equity_delivery_buy_pct: float = 0.001      # 0.1%
-    equity_delivery_sell_pct: float = 0.001     # 0.1%
-    equity_intraday_sell_pct: float = 0.00025   # 0.025% (sell side only)
-    futures_sell_pct: float = 0.0005            # 0.05% (post 1-Apr-2026)
-    options_premium_sell_pct: float = 0.0015    # 0.15% (post 1-Apr-2026)
+    equity_delivery_buy_pct: float = 0.001
+    equity_delivery_sell_pct: float = 0.001
+    equity_intraday_sell_pct: float = 0.00025
+    futures_sell_pct: float = 0.0005
+    options_premium_sell_pct: float = 0.0015
     options_premium_exercise_pct: float = 0.0015
+    source_citation: str = ""
+    verified: bool = True
 
 
-# Ship at least two schedules out of the box: pre- and post-Budget 2026.
-# Callers select by trade date; default to the latest if the date is after
-# every schedule's effective_from.
 DEFAULT_STT_SCHEDULES: list[STTRateSchedule] = [
     STTRateSchedule(
-        effective_from=date(2004, 10, 1),  # STT Act inception, pre-2026 rates
-        futures_sell_pct=0.0002,            # 0.02%
-        options_premium_sell_pct=0.001,     # 0.10%
-        options_premium_exercise_pct=0.00125,  # 0.125%
+        effective_from=date(2004, 10, 1),
+        futures_sell_pct=0.0001,
+        options_premium_sell_pct=0.0005,
+        options_premium_exercise_pct=0.00125,
+        source_citation="Pre-2023 historical baseline (approximate; pre-2023 F&O revisions unverified)",
+        verified=False,
     ),
     STTRateSchedule(
-        effective_from=date(2026, 4, 1),   # Budget 2026-27 revision
+        effective_from=date(2023, 4, 1),
+        futures_sell_pct=0.000125,
+        options_premium_sell_pct=0.000625,
+        options_premium_exercise_pct=0.00125,
+        source_citation="Finance Act 2023 (w.e.f. 2023-04-01)",
+        verified=True,
+    ),
+    STTRateSchedule(
+        effective_from=date(2024, 10, 1),
+        futures_sell_pct=0.0002,
+        options_premium_sell_pct=0.0010,
+        options_premium_exercise_pct=0.00125,
+        source_citation="Finance (No. 2) Act 2024 (w.e.f. 2024-10-01)",
+        verified=True,
+    ),
+    STTRateSchedule(
+        effective_from=date(2026, 4, 1),
         futures_sell_pct=0.0005,
         options_premium_sell_pct=0.0015,
         options_premium_exercise_pct=0.0015,
+        source_citation="Finance Act 2026 / Union Budget 2026-27 (w.e.f. 2026-04-01)",
+        verified=True,
+    ),
+]
+
+
+@dataclass(frozen=True)
+class ExchangeFeeSchedule:
+    """Effective-dated NSE/BSE exchange transaction charge rates."""
+
+    effective_from: date
+    nse_equity_pct: float = 0.0000297
+    nse_futures_pct: float = 0.0000173
+    nse_options_pct: float = 0.0003503
+    bse_equity_pct: float = 0.0000375
+    bse_futures_pct: float = 0.0
+    bse_options_pct: float = 0.0000500
+    source_citation: str = ""
+    verified: bool = True
+
+
+DEFAULT_EXCHANGE_FEE_SCHEDULES: list[ExchangeFeeSchedule] = [
+    ExchangeFeeSchedule(
+        effective_from=date(2018, 1, 1),
+        nse_equity_pct=0.0000325,
+        nse_futures_pct=0.0000190,
+        nse_options_pct=0.0005000,
+        bse_equity_pct=0.0000375,
+        bse_futures_pct=0.0,
+        bse_options_pct=0.0000500,
+        source_citation="Pre-Oct-2024 broker-slab approximate schedule (unverified per-broker tier)",
+        verified=False,
+    ),
+    ExchangeFeeSchedule(
+        effective_from=date(2024, 10, 1),
+        nse_equity_pct=0.0000297,
+        nse_futures_pct=0.0000173,
+        nse_options_pct=0.0003503,
+        bse_equity_pct=0.0000375,
+        bse_futures_pct=0.0,
+        bse_options_pct=0.0000500,
+        source_citation="SEBI/HO/MRD/TPD-1/P/CIR/2024/92 True-to-Label (w.e.f. 2024-10-01)",
+        verified=True,
+    ),
+    ExchangeFeeSchedule(
+        effective_from=date(2027, 1, 1),
+        nse_equity_pct=0.0000297,
+        nse_futures_pct=0.0000173,
+        nse_options_pct=0.0003503,
+        bse_equity_pct=0.0000300,
+        bse_futures_pct=0.0,
+        bse_options_pct=0.0000500,
+        source_citation="BSE cash revision ₹300/crore (w.e.f. 2027-01-01)",
+        verified=True,
     ),
 ]
 
 
 @dataclass(frozen=True)
 class IndianCostConfig:
-    """
-    Everything else in the stack: stamp duty, exchange charges, SEBI fees,
-    GST, DP charges, and brokerage. These don't change as often as STT but
-    are still exposed as config, not constants, since exchange/SEBI fee
-    bps and brokerage plans do get revised.
-    """
-    # Stamp duty - buy-side only, centrally standardized post-2020 amendment.
-    stamp_duty_equity_delivery_buy_pct: float = 0.00015   # 0.015%
-    stamp_duty_equity_intraday_buy_pct: float = 0.00003   # 0.003%
-    stamp_duty_futures_buy_pct: float = 0.00002           # 0.002%
-    stamp_duty_options_buy_pct: float = 0.00003           # 0.003%
+    """Configurable Indian statutory, exchange, depository, and brokerage parameters."""
 
-    # Exchange transaction charges - differ by exchange and segment.
+    # Stamp duty - buy-side only, centrally standardized effective 2020-07-01.
+    stamp_duty_equity_delivery_buy_pct: float = 0.00015
+    stamp_duty_equity_intraday_buy_pct: float = 0.00003
+    stamp_duty_futures_buy_pct: float = 0.00002
+    stamp_duty_options_buy_pct: float = 0.00003
+
+    # Default exchange charges (post-Oct 2024 NSE fallback if effective-dated lookup bypassed)
     nse_txn_charge_equity_pct: float = 0.0000297
     nse_txn_charge_futures_pct: float = 0.0000173
-    nse_txn_charge_options_pct: float = 0.0003503  # on premium
+    nse_txn_charge_options_pct: float = 0.0003503
+    bse_txn_charge_equity_pct: float = 0.0000375
+    bse_txn_charge_futures_pct: float = 0.0
+    bse_txn_charge_options_pct: float = 0.0000500
+    use_effective_dated_exchange_fees: bool = True
 
-    # SEBI turnover fee - flat, tiny, applies to all segments.
+    # SEBI turnover fee (₹10 per crore)
     sebi_turnover_fee_pct: float = 0.0000010
 
-    # GST - applies to (brokerage + exchange transaction charges) only.
-    # NOT applied to STT or stamp duty.
+    # GST (18% on brokerage + exchange txn + SEBI turnover fee + DP charges)
     gst_pct: float = 0.18
+    gst_include_sebi_and_dp: bool = True
 
-    # DP (Depository Participant) charges - flat per scrip per SELL day,
-    # delivery holdings only. No US equivalent; new cost line.
-    dp_charge_per_scrip_per_day: float = 15.0  # typical CDSL/NSDL + broker pass-through
+    # DP charges (per scrip per sell day, delivery holdings only)
+    dp_charge_per_scrip_per_day: float = 15.0
 
-    # Brokerage - Indian discount-broker convention: often flat-fee or free
-    # for delivery, flat-fee for intraday/F&O. Kept as the same
-    # flat/pct/tiered abstraction the platform already has.
+    # Brokerage - configurable per broker plan
     brokerage_flat_per_order: float = 20.0
     brokerage_pct_of_turnover: float = 0.0
+    brokerage_intraday_cap_pct: float = 0.0003  # Min(₹20, 0.03%) typical discount broker cap
     brokerage_free_for_delivery: bool = True
 
-    # Lot size lookup - static table, refreshed periodically since NSE
-    # revises F&O lot sizes. Empty dict = no enforcement (equity trades).
-    # Do NOT invent placeholder lot sizes - populating this is a data task
-    # (NSE publishes F&O lot size circulars), leave empty until sourced.
+    # Lot size lookup for F&O
     lot_sizes: dict[str, int] = field(default_factory=dict)
 
     stt_schedules: list[STTRateSchedule] = field(
-        default_factory=lambda: DEFAULT_STT_SCHEDULES
+        default_factory=lambda: list(DEFAULT_STT_SCHEDULES)
+    )
+    exchange_fee_schedules: list[ExchangeFeeSchedule] = field(
+        default_factory=lambda: list(DEFAULT_EXCHANGE_FEE_SCHEDULES)
     )
 
 
 @dataclass(frozen=True)
 class TradeCostBreakdown:
-    """
-    Full statutory + brokerage line-item breakdown for a single trade -
-    mirrors what a real Indian broker contract note shows. Surfaced in
-    trade reports for audit-trail transparency.
-    """
+    """Line-item contract-note breakdown for a single trade."""
+
     stt: float
     stamp_duty: float
     exchange_txn_charge: float
@@ -127,6 +404,9 @@ class TradeCostBreakdown:
     brokerage: float
     gst: float
     dp_charge: float
+    cost_model_version: str = COST_MODEL_VERSION
+    schedule_verified: bool = True
+    exchange: str = "NSE"
 
     @property
     def total(self) -> float:
@@ -141,12 +421,13 @@ class TradeCostBreakdown:
         )
 
 
+def infer_exchange(symbol: str) -> Exchange:
+    """Infer Indian exchange from ticker suffix (.BO -> BSE, default NSE)."""
+    return Exchange.BSE if symbol.strip().upper().endswith(".BO") else Exchange.NSE
+
+
 class IndianTradeCostModel:
-    """
-    Drop-in replacement for the current commission-schedule abstraction in
-    execution.py. Computes the full Indian statutory + brokerage cost stack
-    for a single fill, trade-type-aware.
-    """
+    """Effective-dated Indian statutory + brokerage cost model for NSE/BSE."""
 
     def __init__(self, config: IndianCostConfig | None = None) -> None:
         self.config = config or IndianCostConfig()
@@ -159,6 +440,16 @@ class IndianTradeCostModel:
             raise ValueError(f"No STT schedule covers trade_date={trade_date}")
         return max(applicable, key=lambda s: s.effective_from)
 
+    def _exchange_schedule_for(self, trade_date: date) -> ExchangeFeeSchedule | None:
+        if not self.config.use_effective_dated_exchange_fees:
+            return None
+        applicable = [
+            s for s in self.config.exchange_fee_schedules if s.effective_from <= trade_date
+        ]
+        if not applicable:
+            return None
+        return max(applicable, key=lambda s: s.effective_from)
+
     def compute(
         self,
         *,
@@ -169,25 +460,15 @@ class IndianTradeCostModel:
         trade_date: date,
         symbol: str,
         is_option_exercise: bool = False,
+        intrinsic_value_per_unit: float | None = None,
         is_last_sell_of_day_for_scrip: bool = True,
+        exchange: Exchange | None = None,
     ) -> TradeCostBreakdown:
-        """
-        Compute the full cost breakdown for one fill.
-
-        For options, `price` is expected to be the premium per unit, not
-        the strike or underlying spot.
-
-        `is_last_sell_of_day_for_scrip` gates DP charge application - DP
-        charges are per scrip per day, not per fill, so the execution
-        engine should only pass True once per scrip per day even if a
-        position is sold across multiple fills.
-        """
+        """Compute full statutory + brokerage breakdown for one fill."""
         turnover = quantity * price
         stt_sched = self._stt_schedule_for(trade_date)
+        exch = exchange or infer_exchange(symbol)
 
-        # Lot size enforcement for F&O - hard constraint, not a rounding
-        # convenience. Raise rather than silently round, since silently
-        # rounding order size changes backtest fill economics.
         if trade_type in (TradeType.FUTURES, TradeType.OPTIONS):
             lot = self.config.lot_sizes.get(symbol)
             if lot and quantity % lot != 0:
@@ -213,9 +494,14 @@ class IndianTradeCostModel:
                 stt = turnover * stt_sched.futures_sell_pct
         elif trade_type is TradeType.OPTIONS:
             if side is OrderSide.SELL:
-                stt = turnover * stt_sched.options_premium_sell_pct
+                stt += turnover * stt_sched.options_premium_sell_pct
             if is_option_exercise:
-                stt = turnover * stt_sched.options_premium_exercise_pct
+                ex_base = (
+                    quantity * intrinsic_value_per_unit
+                    if intrinsic_value_per_unit is not None
+                    else turnover
+                )
+                stt += ex_base * stt_sched.options_premium_exercise_pct
         stt = self._round_to_nearest_rupee(stt)
 
         # --- Stamp duty (buy-side only) ---
@@ -229,13 +515,40 @@ class IndianTradeCostModel:
             }[trade_type]
             stamp_duty = turnover * stamp_rate
 
-        # --- Exchange transaction charges ---
-        exch_rate = {
-            TradeType.EQUITY_DELIVERY: self.config.nse_txn_charge_equity_pct,
-            TradeType.EQUITY_INTRADAY: self.config.nse_txn_charge_equity_pct,
-            TradeType.FUTURES: self.config.nse_txn_charge_futures_pct,
-            TradeType.OPTIONS: self.config.nse_txn_charge_options_pct,
-        }[trade_type]
+        # --- Exchange transaction charges (NSE vs BSE) ---
+        exch_sched = self._exchange_schedule_for(trade_date)
+        if exch_sched is not None:
+            if exch is Exchange.BSE:
+                exch_rate = {
+                    TradeType.EQUITY_DELIVERY: exch_sched.bse_equity_pct,
+                    TradeType.EQUITY_INTRADAY: exch_sched.bse_equity_pct,
+                    TradeType.FUTURES: exch_sched.bse_futures_pct,
+                    TradeType.OPTIONS: exch_sched.bse_options_pct,
+                }[trade_type]
+            else:
+                exch_rate = {
+                    TradeType.EQUITY_DELIVERY: exch_sched.nse_equity_pct,
+                    TradeType.EQUITY_INTRADAY: exch_sched.nse_equity_pct,
+                    TradeType.FUTURES: exch_sched.nse_futures_pct,
+                    TradeType.OPTIONS: exch_sched.nse_options_pct,
+                }[trade_type]
+            exch_verified = exch_sched.verified
+        else:
+            if exch is Exchange.BSE:
+                exch_rate = {
+                    TradeType.EQUITY_DELIVERY: self.config.bse_txn_charge_equity_pct,
+                    TradeType.EQUITY_INTRADAY: self.config.bse_txn_charge_equity_pct,
+                    TradeType.FUTURES: self.config.bse_txn_charge_futures_pct,
+                    TradeType.OPTIONS: self.config.bse_txn_charge_options_pct,
+                }[trade_type]
+            else:
+                exch_rate = {
+                    TradeType.EQUITY_DELIVERY: self.config.nse_txn_charge_equity_pct,
+                    TradeType.EQUITY_INTRADAY: self.config.nse_txn_charge_equity_pct,
+                    TradeType.FUTURES: self.config.nse_txn_charge_futures_pct,
+                    TradeType.OPTIONS: self.config.nse_txn_charge_options_pct,
+                }[trade_type]
+            exch_verified = True
         exchange_txn_charge = turnover * exch_rate
 
         # --- SEBI turnover fee ---
@@ -244,13 +557,14 @@ class IndianTradeCostModel:
         # --- Brokerage ---
         if trade_type is TradeType.EQUITY_DELIVERY and self.config.brokerage_free_for_delivery:
             brokerage = 0.0
+        elif trade_type is TradeType.EQUITY_INTRADAY and self.config.brokerage_intraday_cap_pct > 0:
+            pct_cap = turnover * self.config.brokerage_intraday_cap_pct
+            flat = self.config.brokerage_flat_per_order
+            brokerage = min(flat, pct_cap) if flat > 0 else pct_cap
         else:
             brokerage = self.config.brokerage_flat_per_order + (
                 turnover * self.config.brokerage_pct_of_turnover
             )
-
-        # --- GST (on brokerage + exchange txn charge only) ---
-        gst = (brokerage + exchange_txn_charge) * self.config.gst_pct
 
         # --- DP charges (sell, delivery holdings, once per scrip per day) ---
         dp_charge = 0.0
@@ -261,6 +575,12 @@ class IndianTradeCostModel:
         ):
             dp_charge = self.config.dp_charge_per_scrip_per_day
 
+        # --- GST (18% on brokerage + exchange txn + SEBI fee + DP charge) ---
+        gst_base = brokerage + exchange_txn_charge
+        if self.config.gst_include_sebi_and_dp:
+            gst_base += sebi_fee + dp_charge
+        gst = gst_base * self.config.gst_pct
+
         return TradeCostBreakdown(
             stt=stt,
             stamp_duty=stamp_duty,
@@ -269,6 +589,9 @@ class IndianTradeCostModel:
             brokerage=brokerage,
             gst=gst,
             dp_charge=dp_charge,
+            cost_model_version=COST_MODEL_VERSION,
+            schedule_verified=bool(stt_sched.verified and exch_verified),
+            exchange=exch.value,
         )
 
     @staticmethod
