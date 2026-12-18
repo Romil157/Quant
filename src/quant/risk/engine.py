@@ -291,8 +291,18 @@ class RiskEngine:
         if base_value == 0:
             return 0.0
 
-        # Market shock: apply to all positions
-        market_impact = base_value * scenario.market_shock
+        # Market & Sector shocks (apply sector-specific shock if mapped, else market_shock,
+        # without double-counting market + sector shocks on the same position)
+        shock_impact = 0.0
+        if positions:
+            for symbol, pos in positions.items():
+                sec = sector_map.get(symbol) if sector_map else None
+                if sec and scenario.sector_shocks and sec in scenario.sector_shocks:
+                    shock_impact += pos.market_value * scenario.sector_shocks[sec]
+                else:
+                    shock_impact += pos.market_value * scenario.market_shock
+        else:
+            shock_impact = base_value * scenario.market_shock
 
         # Volatility shock: increase VaR
         if len(returns) > 0:
@@ -311,45 +321,40 @@ class RiskEngine:
                 stressed_spread = base_spread * scenario.liquidity_shock
                 liquidity_impact += notional * (stressed_spread - base_spread)
 
-        # Sector shocks
-        sector_impact = 0.0
-        if scenario.sector_shocks and sector_map:
-            for symbol, pos in positions.items():
-                sec = sector_map.get(symbol)
-                if sec and sec in scenario.sector_shocks:
-                    shock = scenario.sector_shocks[sec]
-                    sector_impact += pos.market_value * shock
-
-        total_pnl = market_impact - vol_impact - liquidity_impact + sector_impact
+        total_pnl = shock_impact - vol_impact - liquidity_impact
         return base_value + total_pnl
 
     def check_limits(self, metrics: RiskMetrics) -> dict[str, bool]:
         """Check all risk limits."""
         port_val = getattr(metrics, 'portfolio_value', 0.0)
-        # Handle both dollar amounts and pre-normalized fractions
-        gross_ratio = (metrics.gross_exposure / port_val) if port_val > 0 and metrics.gross_exposure > 1.0 else metrics.gross_exposure
+        # Normalize currency exposures by portfolio_value whenever portfolio_value > 0
+        gross_ratio = (metrics.gross_exposure / port_val) if port_val > 0 else metrics.gross_exposure
         net_val = abs(metrics.net_exposure)
-        net_ratio = (net_val / port_val) if port_val > 0 and net_val > 1.0 else net_val
+        net_ratio = (net_val / port_val) if port_val > 0 else net_val
 
         limits_dict = {
-            'max_drawdown': metrics.max_drawdown <= self.limits.max_drawdown,
-            'var_95': metrics.var_95 <= self.limits.max_var_95,
-            'cvar_95': metrics.cvar_95 <= self.limits.max_cvar_95,
-            'gross_exposure': gross_ratio <= self.limits.max_gross_exposure,
-            'net_exposure': net_ratio <= self.limits.max_net_exposure,
-            'max_position': metrics.largest_position <= self.limits.max_position,
-            'concentration': metrics.concentration <= self.limits.max_concentration,
-            'leverage': metrics.leverage <= self.limits.max_leverage,
-            'sector_exposure': all(
-                v <= self.limits.max_sector_exposure
-                for v in metrics.sector_exposures.values()
+            'max_drawdown': bool(metrics.max_drawdown <= self.limits.max_drawdown),
+            'var_95': bool(metrics.var_95 <= self.limits.max_var_95),
+            'cvar_95': bool(metrics.cvar_95 <= self.limits.max_cvar_95),
+            'gross_exposure': bool(gross_ratio <= self.limits.max_gross_exposure),
+            'net_exposure': bool(net_ratio <= self.limits.max_net_exposure),
+            'max_position': bool(metrics.largest_position <= self.limits.max_position),
+            'concentration': bool(metrics.concentration <= self.limits.max_concentration),
+            'leverage': bool(metrics.leverage <= self.limits.max_leverage),
+            'sector_exposure': bool(
+                all(
+                    v <= self.limits.max_sector_exposure
+                    for v in metrics.sector_exposures.values()
+                )
             ),
         }
 
         if self.limits.max_factor_exposure:
-            limits_dict['factor_exposure'] = all(
-                abs(metrics.factor_exposures.get(f, 0.0)) <= limit
-                for f, limit in self.limits.max_factor_exposure.items()
+            limits_dict['factor_exposure'] = bool(
+                all(
+                    abs(metrics.factor_exposures.get(f, 0.0)) <= limit
+                    for f, limit in self.limits.max_factor_exposure.items()
+                )
             )
 
         return limits_dict

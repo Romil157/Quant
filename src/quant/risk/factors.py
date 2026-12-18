@@ -193,6 +193,10 @@ class MacroFactorRiskModel:
         f_factors = aligned[factors].to_numpy(dtype=float)
 
         t_obs = len(aligned)
+        if t_obs <= len(factors) + 1:
+            raise ValueError(
+                f"Insufficient observations ({t_obs}) for MacroFactorRiskModel with {len(factors)} factors"
+            )
         # Add constant for intercept: [1, F]
         x_mat = np.column_stack([np.ones(t_obs), f_factors])
 

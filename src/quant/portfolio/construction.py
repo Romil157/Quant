@@ -55,10 +55,19 @@ def _validate_constraints(n: int, constraints: PortfolioConstraints) -> None:
     """Validate that constraints are mathematically feasible for n assets."""
     if n <= 0:
         return
+    if constraints.max_position <= 0:
+        raise ValueError(
+            f"Infeasible portfolio constraints: max_position={constraints.max_position} must be > 0"
+        )
     if constraints.long_only and (n * constraints.max_position < 1.0 - 1e-6):
         raise ValueError(
             f"Infeasible portfolio constraints: long-only max_position={constraints.max_position} "
             f"across {n} assets cannot sum to 1.0 (maximum possible sum={n * constraints.max_position:.4f})"
+        )
+    if not constraints.long_only and constraints.max_gross_exposure < 1.0 - 1e-6:
+        raise ValueError(
+            f"Infeasible portfolio constraints: max_gross_exposure={constraints.max_gross_exposure} < 1.0 "
+            "cannot satisfy sum(w) == 1.0"
         )
 
 
@@ -266,14 +275,24 @@ def risk_parity(
     cov = _regularize_covariance(np.asarray(cov_matrix, dtype=float))
 
     def risk_contribution(weights: np.ndarray) -> np.ndarray:
-        port_vol = float(np.sqrt(max(1e-12, float(weights @ cov @ weights))))
-        mrc = (cov @ weights) / port_vol
-        return np.asarray(weights * mrc, dtype=float)
+        port_var = max(1e-12, float(weights @ cov @ weights))
+        mrc = cov @ weights
+        return np.asarray((weights * mrc) / port_var, dtype=float)
+
+    if constraints.risk_budgets:
+        raw_b = np.array(
+            [max(0.0, float(constraints.risk_budgets.get(str(sym), 1.0))) for sym in cov_matrix.index],
+            dtype=float,
+        )
+        b_sum = float(raw_b.sum())
+        target_rc = raw_b / b_sum if b_sum > 0 else np.full(n, 1.0 / n)
+    else:
+        target_rc = np.full(n, 1.0 / n)
 
     def objective(weights: np.ndarray) -> float:
         rc = risk_contribution(weights)
-        target_rc = np.sum(rc) / n
-        return float(np.sum((rc - target_rc) ** 2))
+        # Scale up to O(1) so SLSQP ftol=1e-6 converges accurately even on daily covariance matrices
+        return float(1e4 * np.sum((rc - target_rc) ** 2))
 
     variances = np.diag(cov)
     inv_vols = 1.0 / np.sqrt(np.maximum(variances, 1e-8))
@@ -529,7 +548,7 @@ def black_litterman(
     # Implied equilibrium returns: Pi = delta * Sigma * w_mkt
     pi = risk_aversion * (cov @ w_mkt)
 
-    p_mat = np.asarray(views_P, dtype=float)
+    p_mat = np.atleast_2d(np.asarray(views_P, dtype=float))
     q_vec = np.asarray(views_Q, dtype=float).reshape(-1, 1)
 
     tau_sigma = tau * cov
@@ -537,7 +556,7 @@ def black_litterman(
         omega = np.diag(np.diag(p_mat @ tau_sigma @ p_mat.T))
         np.fill_diagonal(omega, np.maximum(np.diag(omega), 1e-6))
     else:
-        omega = np.asarray(omega, dtype=float)
+        omega = np.atleast_2d(np.asarray(omega, dtype=float))
 
     inv_tau_sigma = np.linalg.pinv(tau_sigma)
     inv_omega = np.linalg.pinv(omega)
@@ -550,10 +569,12 @@ def black_litterman(
     # Posterior covariance
     sigma_bl = pd.DataFrame(cov + m_cov, index=cov_matrix.index, columns=cov_matrix.columns)
 
+    # mean_variance minimizes (risk_aversion * w^T Sigma w - w^T mu), whose FOC is
+    # 2 * risk_aversion * Sigma w = mu; divide risk_aversion by 2 to match Pi = delta * Sigma * w_mkt.
     return mean_variance(
         expected_returns=mu_bl_series,
         cov_matrix=sigma_bl,
-        risk_aversion=risk_aversion,
+        risk_aversion=risk_aversion / 2.0,
         constraints=constraints,
     )
 
@@ -563,6 +584,7 @@ def mean_cvar_portfolio(
     alpha: float = 0.95,
     target_return: float | None = None,
     constraints: PortfolioConstraints | None = None,
+    strict: bool = False,
 ) -> pd.Series:
     """Mean-CVaR (Conditional Value-at-Risk) optimization using Rockafellar & Uryasev (2000).
 
@@ -580,39 +602,73 @@ def mean_cvar_portfolio(
 
     _validate_constraints(n_assets, constraints)
 
-    # Variables: x = [w_1, ..., w_N, gamma, u_1, ..., u_S]
-    # Dimension: N + 1 + S
-    c = np.zeros(n_assets + 1 + s_scenarios)
-    c[n_assets] = 1.0  # gamma
-    c[n_assets + 1:] = 1.0 / ((1.0 - alpha) * s_scenarios)
-
     r_mat = clean_ret.to_numpy(dtype=float)
     mean_r = np.mean(r_mat, axis=0)
+    upper_w = min(constraints.max_position, 1.0) if constraints.long_only else constraints.max_position
+    lower_w = 0.0 if constraints.long_only else -upper_w
 
     has_target = target_return is not None
-    n_ineq = s_scenarios + (1 if has_target else 0)
-    a_ub = np.zeros((n_ineq, n_assets + 1 + s_scenarios))
-    b_ub = np.zeros(n_ineq)
+    enforce_gross = (not constraints.long_only) and np.isfinite(constraints.max_gross_exposure)
 
-    # -r_s^T w - gamma - u_s <= 0
-    a_ub[:s_scenarios, :n_assets] = -r_mat
-    a_ub[:s_scenarios, n_assets] = -1.0
-    a_ub[:s_scenarios, n_assets + 1:] = -np.eye(s_scenarios)
+    if enforce_gross:
+        # Variables: [w_1..w_N, w+_1..w+_N, w-_1..w-_N, gamma, u_1..u_S]
+        n_vars = 3 * n_assets + 1 + s_scenarios
+        c = np.zeros(n_vars)
+        gamma_idx = 3 * n_assets
+        u_start = gamma_idx + 1
+        c[gamma_idx] = 1.0
+        c[u_start:] = 1.0 / ((1.0 - alpha) * s_scenarios)
 
-    if target_return is not None:
-        a_ub[s_scenarios, :n_assets] = -mean_r
-        b_ub[s_scenarios] = -float(target_return)
+        n_ineq = s_scenarios + 1 + (1 if has_target else 0)
+        a_ub = np.zeros((n_ineq, n_vars))
+        b_ub = np.zeros(n_ineq)
+        a_ub[:s_scenarios, :n_assets] = -r_mat
+        a_ub[:s_scenarios, gamma_idx] = -1.0
+        a_ub[:s_scenarios, u_start:] = -np.eye(s_scenarios)
+        # sum(w+ + w-) <= max_gross_exposure
+        a_ub[s_scenarios, n_assets:3 * n_assets] = 1.0
+        b_ub[s_scenarios] = float(constraints.max_gross_exposure)
+        if target_return is not None:
+            a_ub[s_scenarios + 1, :n_assets] = -mean_r
+            b_ub[s_scenarios + 1] = -float(target_return)
 
-    # Equality constraint: sum(w_i) = 1.0
-    a_eq = np.zeros((1, n_assets + 1 + s_scenarios))
-    a_eq[0, :n_assets] = 1.0
-    b_eq = np.array([1.0])
+        # Equality: sum(w) = 1 and w_i - w+_i + w-_i = 0
+        a_eq = np.zeros((1 + n_assets, n_vars))
+        b_eq = np.zeros(1 + n_assets)
+        a_eq[0, :n_assets] = 1.0
+        b_eq[0] = 1.0
+        for i in range(n_assets):
+            a_eq[1 + i, i] = 1.0
+            a_eq[1 + i, n_assets + i] = -1.0
+            a_eq[1 + i, 2 * n_assets + i] = 1.0
 
-    upper_w = min(constraints.max_position, 1.0)
-    lower_w = 0.0 if constraints.long_only else -upper_w
-    bounds: list[tuple[float | None, float | None]] = [(lower_w, upper_w) for _ in range(n_assets)]
-    bounds.append((None, None))  # gamma unbounded
-    bounds.extend([(0.0, None) for _ in range(s_scenarios)])  # u_s >= 0
+        bounds: list[tuple[float | None, float | None]] = [(lower_w, upper_w) for _ in range(n_assets)]
+        bounds.extend([(0.0, upper_w) for _ in range(2 * n_assets)])
+        bounds.append((None, None))
+        bounds.extend([(0.0, None) for _ in range(s_scenarios)])
+    else:
+        # Variables: [w_1, ..., w_N, gamma, u_1, ..., u_S]
+        c = np.zeros(n_assets + 1 + s_scenarios)
+        c[n_assets] = 1.0
+        c[n_assets + 1:] = 1.0 / ((1.0 - alpha) * s_scenarios)
+
+        n_ineq = s_scenarios + (1 if has_target else 0)
+        a_ub = np.zeros((n_ineq, n_assets + 1 + s_scenarios))
+        b_ub = np.zeros(n_ineq)
+        a_ub[:s_scenarios, :n_assets] = -r_mat
+        a_ub[:s_scenarios, n_assets] = -1.0
+        a_ub[:s_scenarios, n_assets + 1:] = -np.eye(s_scenarios)
+        if target_return is not None:
+            a_ub[s_scenarios, :n_assets] = -mean_r
+            b_ub[s_scenarios] = -float(target_return)
+
+        a_eq = np.zeros((1, n_assets + 1 + s_scenarios))
+        a_eq[0, :n_assets] = 1.0
+        b_eq = np.array([1.0])
+
+        bounds = [(lower_w, upper_w) for _ in range(n_assets)]
+        bounds.append((None, None))
+        bounds.extend([(0.0, None) for _ in range(s_scenarios)])
 
     res = linprog(
         c=c,
@@ -628,6 +684,8 @@ def mean_cvar_portfolio(
         w_opt = pd.Series(res.x[:n_assets], index=returns.columns, dtype=float)
         return _apply_constraints(w_opt, constraints)
 
+    if strict:
+        raise RuntimeError(f"mean_cvar solver failed: {res.message}")
     logger.warning("mean_cvar solver failed (%s). Falling back to equal weight.", res.message)
     return equal_weight(pd.Series(1.0, index=returns.columns), constraints)
 
@@ -662,38 +720,51 @@ def maximum_diversification(
     )
 
 
-def _project_onto_bounded_simplex(weights: pd.Series, max_pos: float, target_sum: float = 1.0) -> pd.Series:
-    """Project weights onto the simplex [0, max_pos] such that sum equals target_sum."""
-    w = weights.copy().clip(lower=0.0)
-    if len(w) == 0:
-        return w
-    n = len(w)
-    max_cap = min(max_pos, target_sum)
+def _project_onto_bounded_simplex(
+    weights: pd.Series,
+    max_pos: float,
+    target_sum: float = 1.0,
+) -> pd.Series:
+    """Exact Euclidean (L2) projection onto bounded simplex {w: sum(w)=target_sum, 0<=w<=max_pos}.
+
+    Solves KKT condition sum(clip(w0_i + theta*, 0, max_cap)) = target_sum via
+    monotone root-finding over theta.
+    """
+    w_arr = np.asarray(weights, dtype=float)
+    n = len(w_arr)
+    if n == 0:
+        return weights.copy()
+
+    max_cap = min(float(max_pos), float(target_sum))
     if n * max_cap < target_sum - 1e-7:
-        max_cap = target_sum / n
+        raise ValueError(
+            f"Infeasible bounded simplex projection: n={n}, max_pos={max_pos}, target_sum={target_sum}"
+        )
 
-    w_arr = w.to_numpy(dtype=float)
-    if w_arr.sum() <= 0:
-        w_arr = np.ones(n, dtype=float) / n
+    if not np.all(np.isfinite(w_arr)):
+        w_arr = np.nan_to_num(w_arr, nan=0.0, posinf=max_cap, neginf=0.0)
 
-    for _ in range(50):
-        w_arr = np.clip(w_arr, 0.0, max_cap)
-        curr_sum = float(w_arr.sum())
-        if abs(curr_sum - target_sum) < 1e-7:
+    # Monotone bisection for KKT Lagrange multiplier theta*
+    lo = float(-np.max(w_arr)) - 1.0
+    hi = float(max_cap - np.min(w_arr)) + 1.0
+    for _ in range(80):
+        mid = 0.5 * (lo + hi)
+        s = float(np.sum(np.clip(w_arr + mid, 0.0, max_cap)))
+        if abs(s - target_sum) <= 1e-12:
+            lo = hi = mid
             break
-        excess = curr_sum - target_sum
-        unclipped = (w_arr > 1e-8) & (w_arr < max_cap - 1e-8)
-        if not unclipped.any():
-            if curr_sum > 0:
-                w_arr = (w_arr / curr_sum) * target_sum
-            break
-        w_arr[unclipped] -= excess / unclipped.sum()
+        if s < target_sum:
+            lo = mid
+        else:
+            hi = mid
 
-    return pd.Series(w_arr, index=w.index, dtype=float)
+    theta = 0.5 * (lo + hi)
+    projected = np.clip(w_arr + theta, 0.0, max_cap)
+    return pd.Series(projected, index=weights.index, dtype=float)
 
 
 def _apply_constraints(weights: pd.Series, constraints: PortfolioConstraints) -> pd.Series:
-    """Apply portfolio constraints with bounded simplex projection and gross exposure scaling."""
+    """Apply portfolio constraints with bounded simplex projection, turnover, and exposure limits."""
     w = weights.copy()
 
     if constraints.long_only:
@@ -707,8 +778,17 @@ def _apply_constraints(weights: pd.Series, constraints: PortfolioConstraints) ->
 
         net = float(w.sum())
         if abs(net) > constraints.max_net_exposure and abs(net) > 0:
-            scale = constraints.max_net_exposure / abs(net)
-            w = w * scale
+            w = w * (constraints.max_net_exposure / abs(net))
+
+    if constraints.initial_weights is not None and constraints.max_turnover < 1.0:
+        w0 = constraints.initial_weights.reindex(w.index).fillna(0.0).astype(float)
+        delta = w - w0
+        one_way_turnover = 0.5 * float(delta.abs().sum())
+        if one_way_turnover > constraints.max_turnover > 0:
+            scale = constraints.max_turnover / one_way_turnover
+            w = w0 + scale * delta
+            if constraints.long_only:
+                w = _project_onto_bounded_simplex(w, max_pos=constraints.max_position, target_sum=1.0)
 
     return w
 

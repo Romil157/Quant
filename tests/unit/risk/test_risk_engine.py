@@ -263,3 +263,39 @@ def test_custom_stress_scenario():
     assert scenario.market_shock == -0.15
     assert scenario.vol_shock == 2.0
     assert scenario.sector_shocks['Tech'] == -0.25
+
+
+def test_risk_engine_no_sector_double_count_and_ratio_check():
+    """Verify sector shocks override market_shock per position (no double count) and ratios normalize."""
+    engine = RiskEngine(RiskLimits(max_net_exposure=0.5, max_gross_exposure=1.0))
+
+    class Pos:
+        def __init__(self, mv):
+            self.market_value = mv
+
+    # Small net_exposure (0.5 INR on 100,000 portfolio) must normalize by portfolio_value
+    metrics = engine.calculate_metrics(
+        portfolio_values=pd.Series([100_000.0, 100_000.0]),
+        returns=pd.Series([0.001, -0.001]),
+        positions={"A": Pos(50_000.5), "B": Pos(-50_000.0)},
+        prices={"A": 100.0, "B": 100.0},
+    )
+    checks = engine.check_limits(metrics)
+    assert checks["net_exposure"] is True
+    assert checks["gross_exposure"] is False  # 100,000.5 / 100,000 > 1.0
+
+    # Sector shock applies once (not market_shock + sector_shock)
+    scenario = StressScenario(
+        name="Tech Drop",
+        market_shock=-0.10,
+        sector_shocks={"Tech": -0.25},
+    )
+    stressed = engine._apply_scenario(
+        base_value=100_000.0,
+        returns=pd.Series(dtype=float),
+        positions={"TCS.NS": Pos(100_000.0)},
+        prices={"TCS.NS": 3500.0},
+        scenario=scenario,
+        sector_map={"TCS.NS": "Tech"},
+    )
+    assert abs(stressed - 75_000.0) < 1e-6

@@ -191,3 +191,56 @@ def test_all_seven_methods_produce_pairwise_distinct_allocations(synthetic_3asse
         dist = float(np.linalg.norm(np.asarray(w, dtype=float) - eq_arr))
         assert dist > 0.05, f"Method {method.value} unexpectedly degraded to equal weight (dist={dist:.4f})"
 
+
+def test_kkt_water_filling_bounded_simplex_exactness():
+    """Verify exact KKT optimality and feasibility for bounded simplex projection."""
+    from quant.portfolio.construction import (
+        _project_onto_bounded_simplex,
+        black_litterman,
+        mean_cvar_portfolio,
+    )
+
+    # Edge case that previously violated max_pos=0.5 by returning [0.0, 0.0, 1.0]
+    w0 = pd.Series([0.0, 0.0, 0.6], index=["A", "B", "C"])
+    proj = _project_onto_bounded_simplex(w0, max_pos=0.5, target_sum=1.0)
+    assert proj.sum() == pytest.approx(1.0, abs=1e-9)
+    assert (proj >= -1e-9).all()
+    assert (proj <= 0.5 + 1e-9).all()
+    # Exact Euclidean L2 projection of [0, 0, 0.6] onto [0, 0.5] summing to 1 is [0.25, 0.25, 0.5]
+    assert proj["C"] == pytest.approx(0.5, abs=1e-7)
+    assert proj["A"] == pytest.approx(0.25, abs=1e-7)
+    assert proj["B"] == pytest.approx(0.25, abs=1e-7)
+
+    # Infeasible projection must raise ValueError
+    with pytest.raises(ValueError, match="Infeasible"):
+        _project_onto_bounded_simplex(w0, max_pos=0.2, target_sum=1.0)
+
+    # Black-Litterman with views equal to equilibrium prior recovers market weights
+    cov = pd.DataFrame(
+        [[0.04, 0.01], [0.01, 0.09]],
+        index=["NIFTYBEES.NS", "BANKBEES.NS"],
+        columns=["NIFTYBEES.NS", "BANKBEES.NS"],
+    )
+    w_mkt = pd.Series([0.7, 0.3], index=cov.index)
+    delta = 2.5
+    pi = delta * (cov.to_numpy() @ w_mkt.to_numpy())
+    w_bl = black_litterman(
+        cov,
+        w_mkt,
+        views_P=np.eye(2),
+        views_Q=pi,
+        risk_aversion=delta,
+        constraints=PortfolioConstraints(max_position=1.0, long_only=True),
+    )
+    assert np.allclose(w_bl.to_numpy(), w_mkt.to_numpy(), atol=1e-3)
+
+    # Mean-CVaR respects max_gross_exposure when long_only=False
+    rng = np.random.default_rng(7)
+    rets = pd.DataFrame(rng.normal(0.001, 0.02, size=(60, 3)), columns=["A", "B", "C"])
+    w_cvar = mean_cvar_portfolio(
+        rets,
+        constraints=PortfolioConstraints(long_only=False, max_position=1.5, max_gross_exposure=1.5),
+    )
+    assert w_cvar.sum() == pytest.approx(1.0, abs=1e-5)
+    assert w_cvar.abs().sum() <= 1.5 + 1e-5
+
