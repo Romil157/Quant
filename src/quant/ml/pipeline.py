@@ -98,26 +98,75 @@ class MLPipeline:
         raw_features = self.feature_pipeline._build_features(data)
         raw_target = self.feature_pipeline._build_target(data)
 
-        # Align
+        # Align raw features and target before any imputation or scaling
         common_idx = raw_features.index.intersection(raw_target.index)
         raw_features = raw_features.loc[common_idx]
         raw_target = raw_target.loc[common_idx]
 
-        # Fill missing
-        raw_features = self.feature_pipeline.fill_missing(raw_features)
-        raw_target = raw_target.loc[raw_features.index]
+        # Split train/test FIRST with a purge gap >= target_horizon to eliminate boundary leakage
+        n_total = len(raw_features)
+        test_count = max(1, int(n_total * self.config.test_size))
+        purge_gap = max(self.config.cv_config.gap, self.config.feature_config.target_horizon)
+        train_end = max(1, n_total - test_count - purge_gap)
+        test_start = n_total - test_count
 
-        # Remove any remaining NaN
-        valid = raw_features.notna().all(axis=1) & raw_target.notna()
-        raw_features = raw_features[valid]
-        raw_target = raw_target[valid]
+        raw_train = raw_features.iloc[:train_end].copy()
+        y_train_raw = raw_target.iloc[:train_end].copy()
+        raw_test = raw_features.iloc[test_start:].copy()
+        y_test_raw = raw_target.iloc[test_start:].copy()
 
-        # Split train/test strictly before fitting any preprocessing/scalers
-        test_size = int(len(raw_features) * self.config.test_size)
-        raw_train, raw_test = raw_features.iloc[:-test_size], raw_features.iloc[-test_size:]
-        y_train, y_test = raw_target.iloc[:-test_size], raw_target.iloc[-test_size:]
+        # Drop features whose warmup exceeds the training window (decided strictly on raw_train)
+        min_valid_in_train = max(20, len(raw_train) // 3)
+        usable_cols = [
+            col for col in raw_train.columns
+            if int(raw_train[col].notna().sum()) >= min_valid_in_train
+        ]
+        if usable_cols:
+            raw_train = raw_train[usable_cols]
+            raw_test = raw_test[usable_cols]
 
-        # Fit preprocessing strictly on train data
+        # Causal missing-value fill independently per split (no cross-boundary leakage)
+        raw_train = self.feature_pipeline.fill_missing(raw_train)
+        valid_train = raw_train.notna().all(axis=1) & y_train_raw.loc[raw_train.index].notna()
+        raw_train = raw_train.loc[valid_train]
+        y_train = y_train_raw.loc[raw_train.index]
+
+        raw_test = self.feature_pipeline.fill_missing(raw_test)
+        valid_test = raw_test.notna().all(axis=1) & y_test_raw.loc[raw_test.index].notna()
+        raw_test = raw_test.loc[valid_test]
+        y_test = y_test_raw.loc[raw_test.index]
+
+        # Time-series CV on unscaled raw_train so base_model._get_pipeline() fits scaler strictly per fold
+        eff_test_size = self.config.cv_config.test_size
+        eff_train_size = self.config.cv_config.train_size
+        min_needed = (eff_train_size or eff_test_size * 2) + purge_gap + eff_test_size
+        if len(raw_train) < min_needed and len(raw_train) > purge_gap + 30:
+            eff_test_size = max(10, (len(raw_train) - purge_gap) // 4)
+            eff_train_size = min(eff_train_size, eff_test_size * 2) if eff_train_size is not None else None
+
+        cv_cfg = TimeSeriesCVConfig(
+            n_splits=self.config.cv_config.n_splits,
+            train_size=eff_train_size,
+            test_size=eff_test_size,
+            gap=purge_gap,
+            step=self.config.cv_config.step,
+            expanding=self.config.cv_config.expanding,
+            anchor=self.config.cv_config.anchor,
+        )
+        cv = TimeSeriesCV(cv_cfg)
+        base_model = create_model(self.config.model_name, self.config.task, self.config.model_params)
+
+        if cv.split(raw_train, y_train):
+            self.cv_summary = cross_validate(
+                base_model._get_pipeline(),
+                raw_train, y_train,
+                cv=cv,
+                scoring=self._get_scoring_fn(),
+            )
+        else:
+            self.cv_summary = None
+
+        # Fit preprocessing strictly on train data for tuning and final fit
         X_train = self.feature_pipeline._preprocess(raw_train.copy(), fit=True)
         self.feature_pipeline._feature_names = list(X_train.columns)
         self.feature_pipeline._fitted = True
@@ -125,29 +174,18 @@ class MLPipeline:
         # Transform test data using train fitted statistics
         X_test = self.feature_pipeline._preprocess(raw_test.copy(), fit=False)
 
-        # Time-series CV
-        cv = TimeSeriesCV(self.config.cv_config)
-        base_model = create_model(self.config.model_name, self.config.task, self.config.model_params)
-
-        self.cv_summary = cross_validate(
-            base_model._get_pipeline(),
-            X_train, y_train,
-            cv=cv,
-            scoring=self._get_scoring_fn(),
-        )
-
-
-        # Hyperparameter tuning
+        # Hyperparameter tuning (per-fold scaling inside base_model._get_pipeline())
         if tune or (tune is None and self.config.tune_hyperparams):
             base_model = tune_hyperparameters(
                 base_model,
-                X_train, y_train,
+                raw_train, y_train,
                 param_grid=self.config.model_param_grid or self._get_default_param_grid(),
                 cv=self.config.tune_cv,
                 scoring=self.config.tune_scoring,
                 n_iter=self.config.tune_n_iter,
                 method=self.config.tune_method,
                 random_state=self.config.random_state,
+                gap=purge_gap,
             )
 
         # Fit final model
@@ -181,12 +219,14 @@ class MLPipeline:
         )
 
     def predict(self, data: dict[str, pd.DataFrame]) -> pd.DataFrame:
-        """Generate predictions on new data."""
+        """Generate predictions on new data (dropping incomplete leading warmup rows)."""
         if not self.is_fitted or self.feature_pipeline is None or self.model is None:
             raise ValueError("Pipeline not fitted")
 
         X = self.feature_pipeline.transform(data)
-        X = self.feature_pipeline.fill_missing(X)
+        X = self.feature_pipeline.fill_missing(X).dropna()
+        if X.empty:
+            return pd.DataFrame(columns=["predicted"])
 
         preds = self.model.predict(X)
 
@@ -195,12 +235,14 @@ class MLPipeline:
         }, index=X.index)
 
     def predict_proba(self, data: dict[str, pd.DataFrame]) -> np.ndarray:
-        """Predict probabilities (classification)."""
+        """Predict probabilities (classification, dropping incomplete leading warmup rows)."""
         if not self.is_fitted or self.feature_pipeline is None or self.model is None:
             raise ValueError("Pipeline not fitted")
 
         X = self.feature_pipeline.transform(data)
-        X = self.feature_pipeline.fill_missing(X)
+        X = self.feature_pipeline.fill_missing(X).dropna()
+        if X.empty:
+            return np.empty((0, 0))
 
         return self.model.predict_proba(X)
 
@@ -331,38 +373,59 @@ def walk_forward_backtest(
     Returns:
         DataFrame with predictions and actuals
     """
-    # Build features for full dataset
+    # Build raw features and target; perform causal per-window preprocessing
     if pipeline.feature_pipeline is None or pipeline.model is None:
         raise ValueError("Pipeline feature_pipeline and model must not be None")
-    X, y = pipeline.feature_pipeline._build_features(data), pipeline.feature_pipeline._build_target(data)
-    X = pipeline.feature_pipeline.fill_missing(X)
-    y = y.loc[X.index]
-    valid = X.notna().all(axis=1) & y.notna()
-    X = X[valid]
-    y = y[valid]
+    raw_X = pipeline.feature_pipeline._build_features(data)
+    raw_y = pipeline.feature_pipeline._build_target(data)
+    common_idx = raw_X.index.intersection(raw_y.index)
+    raw_X = raw_X.loc[common_idx]
+    raw_y = raw_y.loc[common_idx]
 
+    # Exclude features whose warmup exceeds initial_train (decided strictly on [:initial_train])
+    init_slice = raw_X.iloc[:initial_train]
+    min_init_valid = max(10, initial_train // 3)
+    usable_cols = [
+        col for col in raw_X.columns
+        if int(init_slice[col].notna().sum()) >= min_init_valid
+    ]
+    if usable_cols:
+        raw_X = raw_X[usable_cols]
+
+    purge_gap = max(pipeline.config.cv_config.gap, pipeline.config.feature_config.target_horizon)
     all_predictions = []
 
-    for i in range(initial_train, len(X) - step, step):
-        train_end = i
-        test_end = min(i + step, len(X))
+    for i in range(initial_train, len(raw_X) - step + 1, step):
+        train_end = max(1, i - purge_gap)
+        test_start = i
+        test_end = min(i + step, len(raw_X))
 
-        X_train = X.iloc[:train_end]
-        y_train = y.iloc[:train_end]
-        X_test = X.iloc[train_end:test_end]
-        y_test = y.iloc[train_end:test_end]
+        X_tr_raw = pipeline.feature_pipeline.fill_missing(raw_X.iloc[:train_end].copy())
+        valid_tr = X_tr_raw.notna().all(axis=1) & raw_y.loc[X_tr_raw.index].notna()
+        X_tr_raw = X_tr_raw.loc[valid_tr]
+        y_train = raw_y.loc[X_tr_raw.index]
+
+        X_te_raw = pipeline.feature_pipeline.fill_missing(raw_X.iloc[test_start:test_end].copy())
+        valid_te = X_te_raw.notna().all(axis=1) & raw_y.loc[X_te_raw.index].notna()
+        X_te_raw = X_te_raw.loc[valid_te]
+        y_test = raw_y.loc[X_te_raw.index]
+
+        if len(X_tr_raw) < 10 or len(X_te_raw) == 0:
+            continue
 
         if retrain:
-            # Retrain model
+            step_fp = FeaturePipeline(pipeline.config.feature_config)
+            X_train = step_fp._preprocess(X_tr_raw.copy(), fit=True)
+            X_test = step_fp._preprocess(X_te_raw.copy(), fit=False)
             model = create_model(pipeline.config.model_name, pipeline.config.task, pipeline.config.model_params)
             model.fit(X_train, y_train)
         else:
+            X_test = pipeline.feature_pipeline._preprocess(X_te_raw.copy(), fit=False)
             model = pipeline.model
 
         if model is None:
             raise ValueError("Model object is None")
         y_pred = model.predict(X_test)
-
 
         pred_df = pd.DataFrame({
             'actual': y_test.values,
@@ -371,4 +434,4 @@ def walk_forward_backtest(
 
         all_predictions.append(pred_df)
 
-    return pd.concat(all_predictions).sort_index()
+    return pd.concat(all_predictions).sort_index() if all_predictions else pd.DataFrame(columns=['actual', 'predicted'])

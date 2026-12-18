@@ -320,13 +320,14 @@ def tune_hyperparameters(
     n_iter: int = 20,
     random_state: int = 42,
     method: str = "random",
+    gap: int = 0,
 ) -> BaseMLModel:
     """Tune hyperparameters using chronological time series cross-validation."""
     from sklearn.model_selection import TimeSeriesSplit
 
     pipeline = model._get_pipeline()
     prefixed_grid = {f"model__{k}": v for k, v in param_grid.items()}
-    cv_splitter = TimeSeriesSplit(n_splits=cv) if isinstance(cv, int) else cv
+    cv_splitter = TimeSeriesSplit(n_splits=cv, gap=gap) if isinstance(cv, int) else cv
 
     if method == "grid":
         search = GridSearchCV(
@@ -342,6 +343,7 @@ def tune_hyperparameters(
     search.fit(X, y)
     best_params = {k.replace("model__", ""): v for k, v in search.best_params_.items()}
     model.config.params.update(best_params)
+    model.feature_names = list(X.columns)
     model.model = search.best_estimator_
     model.is_fitted = True
     return model

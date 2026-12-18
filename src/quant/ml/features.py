@@ -386,14 +386,14 @@ class FeaturePipeline:
         return features
 
     def fill_missing(self, features: pd.DataFrame) -> pd.DataFrame:
-        """Fill missing values."""
+        """Fill missing values causally (never backward-filling future bars by default)."""
         features = features.replace([np.inf, -np.inf], np.nan)
         if self.config.fill_method == "ffill":
-            return features.ffill().bfill()
+            return features.ffill()
         elif self.config.fill_method == "bfill":
             return features.bfill().ffill()
         elif self.config.fill_method == "interpolate":
-            return features.interpolate(method='time').ffill().bfill()
+            return features.ffill()
         elif self.config.fill_method == "drop":
             return features.dropna()
         return features

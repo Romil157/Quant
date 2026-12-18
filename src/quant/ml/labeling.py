@@ -57,13 +57,15 @@ def triple_barrier_labeling(
         for ev in events:
             if ev in idx_set:
                 pos = clean_prices.index.get_loc(ev)
-                if isinstance(pos, int) and pos < n - 1:
-                    event_indices.append(pos)
-                elif hasattr(pos, "__iter__"):
-                    # Handle duplicate timestamps
-                    first_pos = int(list(pos)[0])
-                    if first_pos < n - 1:
-                        event_indices.append(first_pos)
+                if isinstance(pos, (int, np.integer)) and int(pos) < n - 1:
+                    event_indices.append(int(pos))
+                elif isinstance(pos, slice):
+                    if pos.start < n - 1:
+                        event_indices.append(int(pos.start))
+                elif isinstance(pos, np.ndarray):
+                    true_idxs = np.flatnonzero(pos) if pos.dtype == bool else pos
+                    if len(true_idxs) > 0 and int(true_idxs[0]) < n - 1:
+                        event_indices.append(int(true_idxs[0]))
 
     results: list[dict[str, object]] = []
 
@@ -100,13 +102,11 @@ def triple_barrier_labeling(
         p_touch = price_values[touch_idx]
         ret = (p_touch / p0) - 1.0
 
-        if label == 0:
-            if ret > min_ret:
+        if label == 0 and min_ret > 0.0:
+            if ret >= min_ret:
                 label = 1
-            elif ret < -min_ret:
+            elif ret <= -min_ret:
                 label = -1
-            else:
-                label = 0
 
         results.append({
             "event_time": timestamps[idx],

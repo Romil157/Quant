@@ -312,36 +312,54 @@ def purged_kfold_cv(
     y: pd.Series,
     n_splits: int = 5,
     pct_embargo: float = 0.01,
+    t1: pd.Series | None = None,
+    allow_post_test: bool = False,
 ) -> list[tuple]:
-    """
-    Purged K-Fold CV (Lopez de Prado).
+    """Purged K-Fold CV (Lopez de Prado) with optional label-horizon purging.
 
-    Removes embargo periods between train and test to prevent leakage
-    from autocorrelation.
+    Args:
+        X: Feature matrix indexed chronologically.
+        y: Target series.
+        n_splits: Number of folds.
+        pct_embargo: Fraction of samples embargoed around test boundaries.
+        t1: Optional Series mapping event start timestamps (index) to label end
+            timestamps (values). Any training observation whose ``[t0, t1]``
+            span overlaps a test fold interval is purged.
+        allow_post_test: When False (default), keeps strictly causal forward
+            splits (train precedes test). When True, enables full two-sided
+            Purged K-Fold including post-embargo future folds.
     """
     n = len(X)
     indices = np.arange(n)
     embargo = int(n * pct_embargo)
+    split_blocks = np.array_split(indices, n_splits)
+    folds: list[tuple] = []
 
-    # Create splits
-    fold_size = n // n_splits
-    folds = []
+    for test_idx in split_blocks:
+        if len(test_idx) == 0:
+            continue
+        test_start = int(test_idx[0])
+        test_end = int(test_idx[-1]) + 1
 
-    for i in range(n_splits):
-        test_start = i * fold_size
-        test_end = min((i + 1) * fold_size, n)
-
-        # Purge: remove embargo from train
-        train_start = 0
-        train_end = test_start - embargo
-
-        if train_end > train_start:
-            train_idx = indices[train_start:train_end]
+        if allow_post_test:
+            train_mask = np.ones(n, dtype=bool)
+            train_mask[test_start:min(n, test_end + embargo)] = False
+            train_mask[max(0, test_start - embargo):test_start] = False
         else:
-            train_idx = np.array([], dtype=int)
+            train_mask = np.zeros(n, dtype=bool)
+            train_end = max(0, test_start - embargo)
+            train_mask[:train_end] = True
 
-        test_idx = indices[test_start:test_end]
+        if t1 is not None and len(X.index) == n:
+            test_t0 = X.index[test_start]
+            test_t1_max = t1.iloc[test_idx].max() if len(t1) == n else X.index[test_end - 1]
+            for tr_i in np.where(train_mask)[0]:
+                tr_t0 = X.index[tr_i]
+                tr_t1 = t1.iloc[tr_i] if tr_i < len(t1) else tr_t0
+                if pd.notna(tr_t1) and pd.notna(test_t1_max) and (tr_t0 <= test_t1_max and tr_t1 >= test_t0):
+                    train_mask[tr_i] = False
 
+        train_idx = np.where(train_mask)[0]
         folds.append((train_idx, test_idx))
 
     return folds
@@ -353,47 +371,44 @@ def combinatorial_purged_cv(
     n_splits: int = 5,
     n_test_splits: int = 2,
     pct_embargo: float = 0.01,
+    t1: pd.Series | None = None,
 ) -> list[tuple]:
-    """
-    Combinatorial Purged K-Fold CV (Lopez de Prado).
-
-    Creates multiple test set combinations for more robust validation.
-    """
+    """Combinatorial Purged K-Fold CV (Lopez de Prado) with label-span purging."""
     from itertools import combinations
 
     n = len(X)
-    np.arange(n)
     embargo = int(n * pct_embargo)
-    fold_size = n // n_splits
+    split_blocks = np.array_split(np.arange(n), n_splits)
 
-    # Generate all combinations of test folds
-    test_fold_indices = list(range(n_splits))
-    test_combos = list(combinations(test_fold_indices, n_test_splits))
-
+    test_combos = list(combinations(range(n_splits), n_test_splits))
     folds = []
 
     for combo in test_combos:
-        # Test indices from selected folds
-        test_indices: list[int] = []
-        for fold_idx in combo:
-            test_start = fold_idx * fold_size
-            test_end = min((fold_idx + 1) * fold_size, n)
-            test_indices.extend(range(test_start, test_end))
-
-        test_indices_arr = np.array(test_indices)
-
-        # Train indices: everything else minus embargo
+        test_indices_arr = np.concatenate([split_blocks[idx] for idx in combo])
         train_mask = np.ones(n, dtype=bool)
         train_mask[test_indices_arr] = False
 
-        # Apply embargo around test sets
-        for idx in test_indices_arr:
-            start = max(0, idx - embargo)
-            end = min(n, idx + embargo + 1)
-            train_mask[start:end] = False
+        for fold_idx in combo:
+            blk = split_blocks[fold_idx]
+            if len(blk) == 0:
+                continue
+            start_e = max(0, int(blk[0]) - embargo)
+            end_e = min(n, int(blk[-1]) + 1 + embargo)
+            train_mask[start_e:end_e] = False
+
+        if t1 is not None and len(X.index) == n and len(test_indices_arr) > 0:
+            test_starts = X.index[test_indices_arr]
+            test_ends = t1.iloc[test_indices_arr]
+            for tr_i in np.where(train_mask)[0]:
+                tr_t0 = X.index[tr_i]
+                tr_t1 = t1.iloc[tr_i] if tr_i < len(t1) else tr_t0
+                if pd.isna(tr_t1):
+                    continue
+                overlap = ((tr_t0 <= test_ends) & (tr_t1 >= test_starts)).any()
+                if overlap:
+                    train_mask[tr_i] = False
 
         train_indices = np.where(train_mask)[0]
-
         if len(train_indices) > 0 and len(test_indices_arr) > 0:
             folds.append((train_indices, test_indices_arr))
 

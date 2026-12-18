@@ -32,64 +32,84 @@ def calculate_log_returns(prices: pd.Series) -> pd.Series:
 
 def calculate_drawdown(equity: pd.Series) -> pd.Series:
     """Calculate drawdown series from equity curve."""
-    peak = equity.expanding().max()
-    return (equity - peak) / peak
+    clean = equity.dropna()
+    if clean.empty:
+        return pd.Series(dtype=float)
+    peak = clean.expanding().max()
+    safe_peak = peak.where(peak > 0, np.nan)
+    dd = (clean - peak) / safe_peak
+    return dd.fillna(-1.0)
 
 
 def calculate_max_drawdown(equity: pd.Series) -> float:
     """Calculate maximum drawdown."""
     dd = calculate_drawdown(equity)
+    if dd.empty:
+        return 0.0
     return float(abs(dd.min()))
 
 
-def calculate_sharpe(returns: pd.Series, risk_free: float = 0.0) -> float:
+def calculate_sharpe(
+    returns: pd.Series,
+    risk_free: float = 0.0,
+    periods_per_year: int = 252,
+) -> float:
     """Calculate Sharpe ratio (annualized)."""
-    if len(returns) < 2 or returns.std() == 0:
+    clean = returns.dropna()
+    if len(clean) < 2 or clean.std() == 0:
         return 0.0
-    excess = returns.mean() * 252 - risk_free
-    return float(excess / (returns.std() * np.sqrt(252)))
+    excess = clean.mean() * periods_per_year - risk_free
+    return float(excess / (clean.std() * np.sqrt(periods_per_year)))
 
 
-def calculate_sortino(returns: pd.Series, risk_free: float = 0.0) -> float:
+def calculate_sortino(
+    returns: pd.Series,
+    risk_free: float = 0.0,
+    periods_per_year: int = 252,
+) -> float:
     """Calculate Sortino ratio (annualized)."""
-    if len(returns) < 2:
+    clean = returns.dropna()
+    if len(clean) < 2:
         return 0.0
-    rf_daily = risk_free / 252.0
-    excess = returns.mean() * 252.0 - risk_free
-    downside = np.minimum(returns - rf_daily, 0.0)
-    downside_var = np.mean(downside ** 2)
+    rf_daily = risk_free / float(periods_per_year)
+    excess = clean.mean() * float(periods_per_year) - risk_free
+    downside = np.minimum(clean - rf_daily, 0.0)
+    downside_var = float(np.mean(downside ** 2))
     if downside_var <= 0:
         return float(np.inf) if excess > 0 else 0.0
-    downside_std = np.sqrt(downside_var) * np.sqrt(252.0)
+    downside_std = np.sqrt(downside_var) * np.sqrt(float(periods_per_year))
     return float(excess / downside_std)
 
 
-def calculate_calmar(returns: pd.Series, max_dd: float) -> float:
+def calculate_calmar(returns: pd.Series, max_dd: float, periods_per_year: int = 252) -> float:
     """Calculate Calmar ratio using annualized compound return (CAGR)."""
-    if max_dd == 0 or len(returns) == 0:
+    clean = returns.dropna()
+    if max_dd == 0 or len(clean) == 0:
         return 0.0
-    years = len(returns) / 252.0
+    years = len(clean) / float(periods_per_year)
     if years > 0:
-        cum_ret = (1.0 + returns).prod()
-        cagr = (cum_ret ** (1.0 / years)) - 1.0 if cum_ret > 0 else returns.mean() * 252.0
+        cum_ret = (1.0 + clean).prod()
+        cagr = (cum_ret ** (1.0 / years)) - 1.0 if cum_ret > 0 else clean.mean() * periods_per_year
     else:
-        cagr = returns.mean() * 252.0
+        cagr = clean.mean() * periods_per_year
     return float(cagr / max_dd)
 
 
 def calculate_var(returns: pd.Series, confidence: float = 0.95) -> float:
     """Calculate Value at Risk (historical percentile)."""
-    if len(returns) == 0:
+    clean = returns.dropna()
+    if len(clean) == 0:
         return 0.0
-    return float(-np.percentile(returns, (1 - confidence) * 100))
+    return float(-np.percentile(clean, (1 - confidence) * 100))
 
 
 def calculate_cvar(returns: pd.Series, confidence: float = 0.95) -> float:
     """Calculate Conditional VaR (Expected Shortfall)."""
-    if len(returns) == 0:
+    clean = returns.dropna()
+    if len(clean) == 0:
         return 0.0
-    var = calculate_var(returns, confidence)
-    tail = returns[returns <= -var]
+    var = calculate_var(clean, confidence)
+    tail = clean[clean <= -var]
     return float(-tail.mean()) if len(tail) > 0 else var
 
 
@@ -214,8 +234,8 @@ def calculate_cornish_fisher_var(returns: pd.Series, confidence: float = 0.95) -
     if sigma <= 1e-12:
         return 0.0
 
-    s = float(stats.skew(clean_rets))
-    k = float(stats.kurtosis(clean_rets))  # Fisher excess kurtosis
+    s = float(stats.skew(clean_rets, bias=False))
+    k = float(stats.kurtosis(clean_rets, bias=False))  # Fisher excess kurtosis
 
     z = float(stats.norm.ppf(1.0 - confidence))
 
@@ -232,13 +252,19 @@ def calculate_cornish_fisher_var(returns: pd.Series, confidence: float = 0.95) -
 
 
 def calculate_cornish_fisher_cvar(returns: pd.Series, confidence: float = 0.95) -> float:
-    """Calculate Cornish-Fisher Conditional VaR (Expected Shortfall)."""
-    var_cf = calculate_cornish_fisher_var(returns, confidence)
+    """Calculate Cornish-Fisher Conditional VaR via average over tail quantile grid."""
     clean_rets = returns.dropna()
+    if len(clean_rets) < 4:
+        return calculate_cvar(clean_rets, confidence)
+    var_cf = calculate_cornish_fisher_var(clean_rets, confidence)
     tail = clean_rets[clean_rets <= -var_cf]
     if len(tail) > 0:
-        return float(-tail.mean())
-    return var_cf
+        return float(max(var_cf, -tail.mean()))
+    # Analytical Gaussian/CF tail ES approximation when no sample breaches var_cf
+    alpha = 1.0 - confidence
+    qs = np.linspace(0.9999 - alpha, 0.9999, 25)
+    grid_vars = [calculate_cornish_fisher_var(clean_rets, float(q)) for q in qs]
+    return float(max(var_cf, float(np.mean(grid_vars))))
 
 
 def calculate_monte_carlo_var(

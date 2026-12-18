@@ -135,17 +135,23 @@ class OnlineLearner:
         else:
             raise ValueError(f"Unknown model_type: {self.config.model_type}")
 
-    def partial_fit(self, X: pd.DataFrame, y: pd.Series) -> OnlineLearner:
+    def partial_fit(
+        self,
+        X: pd.DataFrame,
+        y: pd.Series,
+        classes: np.ndarray | list[int] | None = None,
+    ) -> OnlineLearner:
         """Incrementally fit the model on new data."""
-        # Handle feature names
         if not self.feature_names:
             self.feature_names = list(X.columns)
         else:
-            # Ensure same columns
             X = X[self.feature_names]
 
-        # Scale features
-        if not self.is_fitted:
+        if hasattr(self.scaler, "partial_fit"):
+            self.scaler.partial_fit(X)
+            X_scaled = self.scaler.transform(X)
+            self.is_fitted = True
+        elif not self.is_fitted:
             X_scaled = self.scaler.fit_transform(X)
             self.is_fitted = True
         else:
@@ -154,7 +160,6 @@ class OnlineLearner:
         y_values = y.values
 
         if self.config.model_type in ["river_linear", "river_ensemble"]:
-            # River models expect dict-like input
             for xi, yi in zip(X_scaled, y_values, strict=False):
                 x_dict = {f"f{i}": val for i, val in enumerate(xi)}
                 if self.config.task == "regression":
@@ -162,10 +167,12 @@ class OnlineLearner:
                 else:
                     self.model.learn_one(x_dict, int(yi))
         else:
-            # sklearn incremental models
             if self.config.task == "classification":
-                classes = np.unique(y_values)
-                self.model.partial_fit(X_scaled, y_values, classes=classes)
+                if classes is not None:
+                    self._known_classes = np.asarray(classes)
+                elif not hasattr(self, "_known_classes") or self._known_classes is None:
+                    self._known_classes = np.unique(y_values)
+                self.model.partial_fit(X_scaled, y_values, classes=self._known_classes)
             else:
                 self.model.partial_fit(X_scaled, y_values)
 

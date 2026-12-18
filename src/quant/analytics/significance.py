@@ -232,26 +232,9 @@ def calculate_dsr(
     n_trials: int | None = None,
     periods_per_year: int = 252,
     confidence_threshold: float = 0.95,
+    sr_variance: float | None = None,
 ) -> DSRResult:
-    """Calculate Deflated Sharpe Ratio (DSR) for a single strategy.
-
-    Parameters
-    ----------
-    returns : pd.Series or np.ndarray
-        Return series of the strategy being evaluated.
-    all_sharpes : list[float] or np.ndarray, optional
-        Annualized Sharpe ratios of all N strategies tested. Defaults to [current_sr].
-    n_trials : int, optional
-        Number of trials N. Defaults to len(all_sharpes).
-    periods_per_year : int, default 252
-        Periods per year.
-    confidence_threshold : float, default 0.95
-        Confidence threshold.
-
-    Returns
-    -------
-    DSRResult
-    """
+    """Calculate Deflated Sharpe Ratio (DSR) for a single strategy."""
     if all_sharpes is None:
         arr = np.asarray(returns, dtype=float)
         arr = arr[~np.isnan(arr)]
@@ -263,7 +246,12 @@ def calculate_dsr(
 
     sharpes_arr = np.asarray(all_sharpes, dtype=float)
     n_t = int(n_trials if n_trials is not None else len(sharpes_arr))
-    sr_var = float(np.var(sharpes_arr, ddof=1)) if n_t > 1 and len(sharpes_arr) > 1 else 0.0
+    if sr_variance is not None:
+        sr_var = max(0.0, float(sr_variance))
+    elif n_t > 1 and len(sharpes_arr) > 1:
+        sr_var = float(np.var(sharpes_arr, ddof=1))
+    else:
+        sr_var = 0.0
 
     exp_max_sr = expected_max_sharpe(n_trials=n_t, sr_variance=sr_var)
 
