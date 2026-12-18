@@ -52,16 +52,20 @@ COPY dashboard ./dashboard
 COPY scripts ./scripts
 COPY pyproject.toml README.md ./
 
+# Ensure runtime data, reports, models, and logs directories are writable by non-root user
+RUN mkdir -p /app/data/raw /app/data/processed /app/data/cache /app/data/paper /app/reports /app/models /app/logs && \
+    chown -R quant:quant /app
+
 # Package is importable directly via PYTHONPATH=/app/src (src copied above).
 # No editable install needed in production.
 
 # Healthcheck: the API exposes /health and /live
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:${PORT}/live', timeout=3)" || exit 1
+    CMD python -c "import os, urllib.request; port = os.getenv('API_PORT', os.getenv('PORT', '8000')); urllib.request.urlopen(f'http://127.0.0.1:{port}/live', timeout=3)" || exit 1
 
 EXPOSE ${PORT}
 
 USER quant
 
 # Default command: production API server. Override with docker run args for CLI/dashboard.
-CMD ["python", "-m", "quant.production.api", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["python", "-m", "quant.production.api", "--host", "0.0.0.0"]

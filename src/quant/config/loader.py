@@ -3,7 +3,7 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class ProjectConfig(BaseModel):
@@ -12,10 +12,10 @@ class ProjectConfig(BaseModel):
 
 
 class DataConfig(BaseModel):
-    raw_root: Path
-    processed_root: Path
-    cache_root: Path
-    metadata_root: Path
+    raw_root: Path = Path("data/raw")
+    processed_root: Path = Path("data/processed")
+    cache_root: Path = Path("data/cache")
+    metadata_root: Path = Path("data/metadata")
 
 
 class LoggingConfig(BaseModel):
@@ -24,14 +24,24 @@ class LoggingConfig(BaseModel):
 
 
 class ProvidersConfig(BaseModel):
+    model_config = ConfigDict(extra="allow")
     mock: dict[str, Any] = Field(default_factory=dict)
+    parquet: dict[str, Any] = Field(default_factory=dict)
 
 
 class AppConfig(BaseModel):
+    model_config = ConfigDict(extra="allow")
     project: ProjectConfig
-    data: DataConfig
-    logging: LoggingConfig
-    providers: ProvidersConfig
+    data: DataConfig = Field(default_factory=DataConfig)
+    logging: LoggingConfig = Field(default_factory=LoggingConfig)
+    providers: ProvidersConfig = Field(default_factory=ProvidersConfig)
+    backtest: dict[str, Any] = Field(default_factory=dict)
+    strategy: dict[str, Any] = Field(default_factory=dict)
+    portfolio: dict[str, Any] = Field(default_factory=dict)
+    execution: dict[str, Any] = Field(default_factory=dict)
+    risk: dict[str, Any] = Field(default_factory=dict)
+    paper_trading: dict[str, Any] = Field(default_factory=dict)
+    research: dict[str, Any] = Field(default_factory=dict)
 
 
 def load_config(path: Path) -> AppConfig:

@@ -1,7 +1,7 @@
 # Paper trading configuration
 project:
   name: quant
-  version: 0.1.0
+  version: 0.2.0
 
 data:
   raw_root: data/raw
@@ -42,9 +42,9 @@ paper_trading:
     
   # Risk limits
   risk:
-    max_position_pct: 0.10
+    max_position_pct: 0.35
     max_gross_exposure: 1.0
-    max_net_exposure: 0.5
+    max_net_exposure: 1.0
     max_daily_loss: 0.05
     max_drawdown: 0.15
     position_limit_check: "pre_trade"
@@ -70,7 +70,7 @@ paper_trading:
     position_log_path: reports/paper/positions.parquet
     pnl_log_path: reports/paper/pnl.parquet
 
-# Safety: live trading must be explicitly enabled
+# Strict boundary: live real-money trading is prohibited in AegisQuant V2
 live_trading:
   enabled: false
-  warning: "NEVER enable live trading without thorough testing"
+  warning: "Live real-money trading is prohibited at runtime; research & simulation only."

@@ -1,7 +1,7 @@
 # Backtest configuration
 project:
   name: quant
-  version: 0.1.0
+  version: 0.2.0
 
 data:
   raw_root: data/raw
@@ -26,6 +26,9 @@ backtest:
   start: "2018-01-01"
   end: "2024-12-31"
   timeframe: "1d"
+  provider: "mock"
+  symbols: ["NIFTYBEES.NS", "JUNIORBEES.NS", "BANKBEES.NS"]
+  execution_timing: "next_open"
   initial_capital: 1000000
   base_currency: "INR"
 
@@ -41,7 +44,7 @@ portfolio:
   max_position: 0.10
   target_volatility: 0.15
   max_gross_exposure: 1.0
-  max_net_exposure: 0.5
+  max_net_exposure: 1.0
   long_only: true
 
 execution:

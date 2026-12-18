@@ -1,7 +1,9 @@
 """FastAPI server for production API."""
 from __future__ import annotations
 
+import asyncio
 import hmac
+import math
 import time
 import uuid
 from collections import defaultdict
@@ -23,7 +25,7 @@ from fastapi import (
 )
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, PlainTextResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from quant.analytics import (
@@ -99,7 +101,7 @@ class BacktestRequest(BaseModel):
     symbols: list[str]
     start_date: str
     end_date: str
-    initial_capital: float = 100000
+    initial_capital: float = Field(default=100000, gt=0, le=1e11)
     currency: str = "INR"
     trade_type: str = "equity_delivery"
     parameters: dict[str, Any] = Field(default_factory=dict)
@@ -148,10 +150,22 @@ class HealthResponse(BaseModel):
 class PortfolioOptimizeRequest(BaseModel):
     returns: dict[str, list[float]]
     method: str = "hierarchical_risk_parity"
-    max_position: float = 1.0
+    max_position: float = Field(default=1.0, gt=0.0, le=2.0)
     target_return: float | None = None
-    risk_aversion: float = 1.0
+    risk_aversion: float = Field(default=1.0, gt=0.0)
     long_only: bool = True
+
+    @field_validator("returns")
+    @classmethod
+    def _validate_returns_finite(cls, v: dict[str, list[float]]) -> dict[str, list[float]]:
+        if len(v) > MAX_SYMBOLS:
+            raise ValueError(f"Asset count cannot exceed {MAX_SYMBOLS}")
+        for sym, vals in v.items():
+            if len(vals) > 5000:
+                raise ValueError(f"Return series for {sym} exceeds 5000 observations")
+            if any(not math.isfinite(float(x)) for x in vals):
+                raise ValueError(f"Non-finite value in return series for {sym}")
+        return v
 
 
 class PortfolioOptimizeResponse(BaseModel):
@@ -165,7 +179,15 @@ class PortfolioOptimizeResponse(BaseModel):
 class FactorRiskRequest(BaseModel):
     returns: dict[str, list[float]]
     weights: dict[str, float] | None = None
-    n_factors: int = 3
+    n_factors: int = Field(default=3, ge=1, le=20)
+
+    @field_validator("returns")
+    @classmethod
+    def _validate_returns_finite(cls, v: dict[str, list[float]]) -> dict[str, list[float]]:
+        for sym, vals in v.items():
+            if any(not math.isfinite(float(x)) for x in vals):
+                raise ValueError(f"Non-finite value in return series for {sym}")
+        return v
 
 
 class FactorRiskResponse(BaseModel):
@@ -178,9 +200,16 @@ class FactorRiskResponse(BaseModel):
 
 
 class StressTestRequest(BaseModel):
-    portfolio_value: float
+    portfolio_value: float = Field(..., gt=0.0)
     positions: dict[str, float]
     sector_map: dict[str, str] | None = None
+
+    @field_validator("positions")
+    @classmethod
+    def _validate_positions_finite(cls, v: dict[str, float]) -> dict[str, float]:
+        if any(not math.isfinite(float(x)) for x in v.values()):
+            raise ValueError("Position market values must be finite")
+        return v
 
 
 class StressScenarioResponse(BaseModel):
@@ -194,9 +223,16 @@ class StressScenarioResponse(BaseModel):
 class TripleBarrierRequest(BaseModel):
     prices: list[float]
     timestamps: list[str] | None = None
-    pt: float = 2.0
-    sl: float = 2.0
-    holding_period: int = 20
+    pt: float = Field(default=2.0, gt=0.0)
+    sl: float = Field(default=2.0, ge=0.0)
+    holding_period: int = Field(default=20, ge=1, le=1000)
+
+    @field_validator("prices")
+    @classmethod
+    def _validate_prices_positive(cls, v: list[float]) -> list[float]:
+        if any((not math.isfinite(float(p))) or p <= 0.0 for p in v):
+            raise ValueError("All prices must be finite and strictly positive")
+        return v
 
 
 class BarrierTouchRecord(BaseModel):
@@ -228,28 +264,36 @@ def reset_rate_limits() -> None:
 
 
 def _check_rate_limit(client_ip: str, limit: int, window_seconds: float = 60.0) -> tuple[bool, int, int]:
-    """Check sliding-window rate limit. Returns (allowed, remaining, reset_seconds)."""
+    """Check sliding-window rate limit with bounded client IP cleanup."""
     now = time.time()
     cutoff = now - window_seconds
     with _rate_limit_lock:
-        timestamps = [t for t in _rate_limit_records[client_ip] if t > cutoff]
-        _rate_limit_records[client_ip] = timestamps
+        if len(_rate_limit_records) > 1024:
+            stale_ips = [ip for ip, ts in _rate_limit_records.items() if not ts or max(ts) <= cutoff]
+            for ip in stale_ips:
+                del _rate_limit_records[ip]
+        timestamps = [t for t in _rate_limit_records.get(client_ip, []) if t > cutoff]
+        if timestamps:
+            _rate_limit_records[client_ip] = timestamps
+        else:
+            _rate_limit_records.pop(client_ip, None)
         remaining = max(0, limit - len(timestamps))
         reset_seconds = int(window_seconds - (now - timestamps[0])) if timestamps else int(window_seconds)
 
         if len(timestamps) >= limit:
             return False, 0, max(1, reset_seconds)
 
-        _rate_limit_records[client_ip].append(now)
+        _rate_limit_records.setdefault(client_ip, []).append(now)
         return True, remaining - 1, max(1, reset_seconds)
 
 
 async def verify_api_key(request: Request) -> None:
     """Verify API key authentication dependency for protected endpoints."""
     config = _app_state.get("config") or get_config()
+    is_prod = str(config.environment).strip().lower() == "production"
 
-    # Fail closed if auth is required
-    if not config.security.require_auth and config.environment != "production":
+    # Fail closed if auth is required or running in production
+    if not config.security.require_auth and not is_prod:
         return  # Auth explicitly disabled for local development
 
     expected_key = config.security.api_key
@@ -273,7 +317,8 @@ async def lifespan(app: FastAPI):
     """Application lifespan manager."""
     config = get_config()
 
-    if (config.security.require_auth or config.environment == "production") and not config.security.api_key:
+    is_prod = str(config.environment).strip().lower() == "production"
+    if (config.security.require_auth or is_prod) and not config.security.api_key:
         raise RuntimeError(
             "API key authentication must be configured when require_auth=True "
             "(QUANT_API_KEY environment variable missing)"
@@ -323,15 +368,15 @@ def create_app(config: ProductionConfig | None = None) -> FastAPI:
         config = get_config()
 
     _app_state["config"] = config
+    is_prod = str(config.environment).strip().lower() == "production"
 
-    if (config.security.require_auth or config.environment == "production") and not config.security.api_key:
+    if (config.security.require_auth or is_prod) and not config.security.api_key:
         raise RuntimeError(
             "API key authentication must be configured when require_auth=True "
             "(QUANT_API_KEY environment variable missing)"
         )
 
-
-    if config.environment == "production":
+    if is_prod:
         if not config.security.allowed_hosts or "*" in config.security.allowed_hosts:
             raise ValueError("SecurityConfig.allowed_hosts must be explicitly configured in production (cannot contain wildcard '*')")
         if not config.api.cors_origins or "*" in config.api.cors_origins:
@@ -350,15 +395,6 @@ def create_app(config: ProductionConfig | None = None) -> FastAPI:
     app.add_middleware(
         TrustedHostMiddleware,
         allowed_hosts=config.security.allowed_hosts,
-    )
-
-    # CORS
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=config.api.cors_origins,
-        allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
     )
 
     # Global Exception Handlers (Prevent stack trace / internal detail leakage)
@@ -403,6 +439,18 @@ def create_app(config: ProductionConfig | None = None) -> FastAPI:
         start_time = time.time()
         request_id = request.headers.get("X-Request-ID") or uuid.uuid4().hex
         request.state.request_id = request_id
+
+        content_len_hdr = request.headers.get("content-length")
+        if content_len_hdr:
+            try:
+                if int(content_len_hdr) > config.api.max_request_size:
+                    return JSONResponse(
+                        status_code=status.HTTP_413_CONTENT_TOO_LARGE if hasattr(status, "HTTP_413_CONTENT_TOO_LARGE") else 413,
+                        content={"detail": "Request payload exceeds max_request_size", "request_id": request_id, "status_code": 413},
+                        headers={"X-Request-ID": request_id},
+                    )
+            except ValueError:
+                pass
 
         # Rate limiting check
         client_ip = request.client.host if request.client else "127.0.0.1"
@@ -474,20 +522,43 @@ def create_app(config: ProductionConfig | None = None) -> FastAPI:
                     headers={"X-Request-ID": request_id},
                 )
 
+    # Registered AFTER rate-limiter middleware so CORS runs outermost (applies to 429/413 too)
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=config.api.cors_origins,
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
     # Health check endpoints (Unauthenticated)
     @app.get("/health", response_model=HealthResponse)
     async def health_check():
-        """Health check endpoint."""
+        """Health check endpoint (sanitizes internal error strings)."""
         health = _app_state.get("health") or get_health_check()
         result = health.run_checks()
-        return HealthResponse(**result)
+        sanitized_checks = {
+            k: {
+                "healthy": bool(v.get("healthy", False)),
+                "error": "Check execution failed" if v.get("error") else None,
+            }
+            for k, v in result.get("checks", {}).items()
+        }
+        return HealthResponse(
+            status=result["status"],
+            timestamp=result["timestamp"],
+            uptime_seconds=result["uptime_seconds"],
+            checks=sanitized_checks,
+        )
 
     @app.get("/health/{check_name}")
     async def health_check_detail(check_name: str):
-        """Detailed health check."""
+        """Detailed health check (sanitizes internal error strings)."""
         health = _app_state.get("health") or get_health_check()
         result = health.run_check(check_name)
-        return JSONResponse(content=result)
+        err = result.get("error")
+        safe_err = "Check not found" if err == "Check not found" else ("Check execution failed" if err else None)
+        return JSONResponse(content={"healthy": bool(result.get("healthy", False)), "error": safe_err})
 
     @app.get("/metrics", response_class=PlainTextResponse)
     async def metrics_endpoint():
@@ -577,7 +648,7 @@ def create_app(config: ProductionConfig | None = None) -> FastAPI:
 
             engine = BacktestEngine(bt_config)
             engine.set_strategy(strategy)
-            results = engine.run(data)
+            results = await asyncio.to_thread(engine.run, data)
 
             equity_curve = results.get("equity_curve")
             returns = results.get("returns")
@@ -656,7 +727,8 @@ def create_app(config: ProductionConfig | None = None) -> FastAPI:
                 end_date=request.end_date,
             )
 
-            result = run_ml_experiment(
+            result = await asyncio.to_thread(
+                run_ml_experiment,
                 data=data,
                 model_name=request.model_name,
                 task=request.task,
@@ -707,7 +779,8 @@ def create_app(config: ProductionConfig | None = None) -> FastAPI:
             end_date=request.end_date,
         )
         model_names = ["linear", "ridge", "rf", "gbr"]
-        results = compare_models(
+        results = await asyncio.to_thread(
+            compare_models,
             data=data,
             model_names=model_names,
             task=request.task,
@@ -918,9 +991,9 @@ def create_app(config: ProductionConfig | None = None) -> FastAPI:
 
 
 def run_server(
-    host: str = "0.0.0.0",
-    port: int = 8000,
-    workers: int = 1,
+    host: str | None = None,
+    port: int | None = None,
+    workers: int | None = None,
     config: ProductionConfig | None = None,
 ):
     """Run the API server."""
@@ -931,14 +1004,21 @@ def run_server(
 
     uvicorn.run(
         "quant.production.api:create_app",
-        host=host,
-        port=port,
-        workers=workers,
+        host=host or config.api.host,
+        port=port or config.api.port,
+        workers=workers if workers is not None else config.api.workers,
         factory=True,
         log_level=config.monitoring.log_level.lower(),
     )
 
 
 if __name__ == "__main__":
-    run_server()
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Run AegisQuant FastAPI server")
+    parser.add_argument("--host", default=None)
+    parser.add_argument("--port", type=int, default=None)
+    parser.add_argument("--workers", type=int, default=None)
+    args = parser.parse_args()
+    run_server(host=args.host, port=args.port, workers=args.workers)
 

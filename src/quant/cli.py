@@ -49,6 +49,7 @@ def backtest(
     end: Annotated[str, typer.Option("--end", help="End date (YYYY-MM-DD)")] = "2023-12-31",
     capital: Annotated[float, typer.Option("--capital", "-c", help="Initial capital")] = 100000.0,
     provider: Annotated[str, typer.Option("--provider", "-p", help="Data provider")] = "mock",
+    config_path: Annotated[Path | None, typer.Option("--config", help="Optional YAML config")] = None,
 ) -> None:
     """Run an automated backtest with statistical significance reporting."""
     from quant.analytics import (
@@ -63,13 +64,20 @@ def backtest(
     from quant.portfolio.construction import PortfolioConstraints
     from quant.strategies import STRATEGY_REGISTRY, create_strategy
 
+    if config_path is not None:
+        app_cfg = load_config(config_path)
+        if "initial_capital" in app_cfg.backtest:
+            capital = float(app_cfg.backtest["initial_capital"])
+        if "name" in app_cfg.strategy and strategy == "momentum":
+            strategy = str(app_cfg.strategy["name"])
+
     sym_list = [s.strip() for s in symbols.split(",") if s.strip()]
     typer.echo(f"Running backtest for '{strategy}' on {sym_list} from {start} to {end}...")
 
     data = download_data(sym_list, start_date=start, end_date=end, provider=provider)
     strat_inst = create_strategy(strategy)
 
-    bt_config = BacktestConfig(initial_capital=capital)
+    bt_config = BacktestConfig(initial_capital=capital, start_date=start, end_date=end)
     bt_config.portfolio_constraints = PortfolioConstraints(
         max_position=1.0,
         max_gross_exposure=1.0,
@@ -128,7 +136,7 @@ def benchmark(
 
 @app.command()
 def download(
-    symbols: Annotated[str, typer.Option("--symbols", help="Comma-separated symbols")] = "AAPL,MSFT,GOOGL",
+    symbols: Annotated[str, typer.Option("--symbols", help="Comma-separated NSE/BSE symbols")] = "RELIANCE.NS,TCS.NS,INFY.NS",
     start: Annotated[str, typer.Option("--start", help="Start date")] = "2020-01-01",
     end: Annotated[str, typer.Option("--end", help="End date")] = "2023-12-31",
     provider: Annotated[str, typer.Option("--provider", help="Data provider")] = "mock",
@@ -145,12 +153,26 @@ def download(
 
 
 @app.command()
+def api(
+    host: Annotated[str | None, typer.Option("--host", help="Bind host")] = None,
+    port: Annotated[int | None, typer.Option("--port", help="Bind port")] = None,
+    workers: Annotated[int | None, typer.Option("--workers", help="Worker processes")] = None,
+) -> None:
+    """Start the FastAPI REST service."""
+    from quant.production.api import run_server
+
+    run_server(host=host, port=port, workers=workers)
+
+
+@app.command()
 def dashboard(
     port: Annotated[int, typer.Option("--port", help="Port to run Streamlit on")] = 8501
 ) -> None:
     """Launch Streamlit research dashboard."""
     typer.echo(f"Launching AegisQuant Research Dashboard on port {port}...")
-    cmd = [sys.executable, "-m", "streamlit", "run", "dashboard/app.py", "--server.port", str(port)]
+    app_file = Path(__file__).resolve().parents[2] / "dashboard" / "app.py"
+    target = str(app_file if app_file.exists() else Path("dashboard/app.py"))
+    cmd = [sys.executable, "-m", "streamlit", "run", target, "--server.port", str(port)]
     subprocess.run(cmd)
 
 

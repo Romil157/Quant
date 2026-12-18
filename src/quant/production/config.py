@@ -6,17 +6,38 @@ import os
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
+
+
+def _mask_url_credentials(raw: str | None) -> str | None:
+    """Redact userinfo passwords from connection URLs while preserving host/path."""
+    if not raw or "://" not in raw:
+        return raw
+    try:
+        parts = urlsplit(raw)
+        if parts.password is None:
+            return raw
+        host_port = parts.hostname or ""
+        if parts.port:
+            host_port = f"{host_port}:{parts.port}"
+        user_prefix = f"{parts.username}:***" if parts.username else "***"
+        return urlunsplit((parts.scheme, f"{user_prefix}@{host_port}", parts.path, parts.query, parts.fragment))
+    except Exception:
+        return "***"
 
 
 class MaskedReprMixin:
     """Dataclass mixin providing automatic masking for sensitive fields in repr/str."""
     _SENSITIVE_FIELDS = {"password", "secret_key", "sentry_dsn", "api_key"}
+    _URL_SECRET_FIELDS = {"jobstore_url"}
 
     def __repr__(self) -> str:
         parts = []
         for f in getattr(self, "__dataclass_fields__", {}).values():
             val = getattr(self, f.name)
-            if f.name in self._SENSITIVE_FIELDS:
+            if f.name in self._URL_SECRET_FIELDS and isinstance(val, str):
+                val_repr = repr(_mask_url_credentials(val))
+            elif f.name in self._SENSITIVE_FIELDS:
                 val_repr = "'***'" if val else ("''" if isinstance(val, str) else "None")
             else:
                 val_repr = repr(val)
@@ -86,8 +107,8 @@ class MonitoringConfig(MaskedReprMixin):
     prometheus_multiproc_dir: str | None = None
 
 
-@dataclass
-class SchedulerConfig:
+@dataclass(repr=False)
+class SchedulerConfig(MaskedReprMixin):
     """Job scheduler configuration."""
     enabled: bool = True
     timezone: str = "UTC"
@@ -162,6 +183,8 @@ class ProductionConfig:
                     value = getattr(obj, f.name)
                     if f.name in ('password', 'secret_key', 'sentry_dsn', 'api_key'):
                         result[f.name] = "***"
+                    elif f.name == 'jobstore_url':
+                        result[f.name] = _mask_url_credentials(value) if isinstance(value, str) else None
                     elif isinstance(value, Path):
                         result[f.name] = str(value)
                     else:
@@ -229,7 +252,7 @@ def load_config_from_env(config: ProductionConfig) -> ProductionConfig:
 
     # Environment
     if env := os.getenv("ENVIRONMENT"):
-        config.environment = env
+        config.environment = env.strip().lower()
     if debug := os.getenv("DEBUG"):
         config.debug = debug.lower() == "true"
 
@@ -281,7 +304,7 @@ def load_config_from_file(path: Path, config: ProductionConfig) -> ProductionCon
                 setattr(config.security, k, v)
 
     if "environment" in data:
-        config.environment = data["environment"]
+        config.environment = str(data["environment"]).strip().lower()
     if "debug" in data:
         config.debug = data["debug"]
 

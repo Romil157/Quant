@@ -102,6 +102,20 @@ class LogContext:
     extra: dict[str, Any] = field(default_factory=dict)
 
 
+_LOG_SECRET_TOKENS = ("api_key", "password", "secret", "token", "sentry_dsn", "authorization")
+
+
+def _redact_log_kwargs(kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Redact credential-bearing log attributes before serialization."""
+    sanitized: dict[str, Any] = {}
+    for k, v in kwargs.items():
+        if any(tok in k.lower() for tok in _LOG_SECRET_TOKENS):
+            sanitized[k] = "***"
+        else:
+            sanitized[k] = v
+    return sanitized
+
+
 class StructuredLogger:
     """Wrapper for structured logging with context."""
 
@@ -155,11 +169,12 @@ class StructuredLogger:
                 'component': self._context.component,
                 **self._context.extra,
             })
+        sanitized = _redact_log_kwargs(kwargs)
         if structlog is not None:
-            getattr(self.logger, level)(event, **kwargs)
+            getattr(self.logger, level)(event, **sanitized)
         else:
             log_method = getattr(self.logger, level if level != 'exception' else 'exception', self.logger.info)
-            msg = f"{event} {kwargs}" if kwargs else event
+            msg = f"{event} {sanitized}" if sanitized else event
             log_method(msg)
 
 
